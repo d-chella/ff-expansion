@@ -1,0 +1,33 @@
+[project]
+name = "ff-expansion"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "httpx>=0.28.1",
+    "jupyterlab>=4.6.2",
+    "matplotlib>=3.11.1",
+    "pandas>=3.0.5",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.31,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "ruff>=0.16.1",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C4", "RUF", "PYI"]
+
+[tool.ruff.lint.per-file-ignores]
+# Notebooks import next to the cell that uses them, on purpose.
+"notebooks/*.ipynb" = ["E402", "I001"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

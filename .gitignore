@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Analysis caches / outputs
+.cache/
+figures/
+.ipynb_checkpoints/
+
+# Saved league snapshots (regenerate with notebooks/00_load_league.ipynb)
+data/
