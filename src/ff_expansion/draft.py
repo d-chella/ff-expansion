@@ -18,6 +18,9 @@ from .scenarios import ExposurePlan
 from .teams import optimal_lineup
 
 __all__ = [
+    "DEVELOPMENT_POOL",
+    "FREE_AGENCY_POOL",
+    "LINEUP_POOL",
     "DraftResult",
     "DraftSelection",
     "expansion_roster_ids",
@@ -26,6 +29,13 @@ __all__ = [
 
 #: How much a pick is favoured when it fills an unfilled starting slot.
 DEFAULT_NEED_BONUS = 1.15
+
+#: Pool indices for :meth:`~ff_expansion.config.DraftOrder.sequence`. Each pool
+#: the expansion teams pick from starts with a different team, so whoever opens
+#: the lineup draft does not also open the development round or free agency.
+LINEUP_POOL = 0
+DEVELOPMENT_POOL = 1
+FREE_AGENCY_POOL = 2
 
 
 def expansion_roster_ids(existing: Sequence[int], count: int) -> list[int]:
@@ -73,6 +83,13 @@ class DraftResult:
     """Exposed assets nobody took."""
     donations: dict[int, list[Asset]] = field(default_factory=dict)
     """Donated picks/taxi, keyed by receiving expansion roster id."""
+    development: dict[int, list[Asset]] = field(default_factory=dict)
+    """Development-slot assets drafted after the lineups, by expansion roster id.
+
+    Held outside the active roster — players as taxi, picks as picks — so they
+    never count toward starter or bench value. They are still losses for the
+    team that nominated them.
+    """
     target_roster_size: int = 0
     plan_name: str = ""
 
@@ -83,10 +100,11 @@ class DraftResult:
             if sel.from_roster_id is None:
                 continue
             losses.setdefault(sel.from_roster_id, []).append(sel.asset)
-        for assets in self.donations.values():
-            for asset in assets:
-                if asset.roster_id is not None:
-                    losses.setdefault(asset.roster_id, []).append(asset)
+        for source in (self.donations, self.development):
+            for assets in source.values():
+                for asset in assets:
+                    if asset.roster_id is not None:
+                        losses.setdefault(asset.roster_id, []).append(asset)
         return losses
 
     def loss_order(self) -> list[int]:
@@ -196,7 +214,7 @@ def simulate_expansion_draft(
     available = plan.pool()
     losses_count: dict[int, int] = dict.fromkeys(existing_ids, 0)
 
-    order = draft_order.sequence(new_teams, target_size)
+    order = draft_order.sequence(new_teams, target_size, pool=LINEUP_POOL)
     selections: list[DraftSelection] = []
     overall = 0
     picks_taken = dict.fromkeys(new_ids, 0)
@@ -262,9 +280,17 @@ def simulate_expansion_draft(
             )
         )
 
+    # Development assets go last, once every lineup is filled: they are future
+    # value, not lineup help, so spending an early pick on one would be wrong.
+    development = _distribute_development(plan, expansion, draft_order)
+    for team in expansion:
+        for asset in development.get(team.roster_id, []):
+            team.add(asset)
+
     taken_ids = {s.asset.asset_id for s in selections}
     donated_ids = {a.asset_id for assets in donations.values() for a in assets}
-    gone = taken_ids | donated_ids
+    development_ids = {a.asset_id for assets in development.values() for a in assets}
+    gone = taken_ids | donated_ids | development_ids
 
     remaining = [
         replace(r, assets=[a for a in r.assets if a.asset_id not in gone])
@@ -277,6 +303,7 @@ def simulate_expansion_draft(
         remaining_rosters=remaining,
         undrafted=[a for a in plan.pool() if a.asset_id not in gone],
         donations=donations,
+        development=development,
         target_roster_size=target_size,
         plan_name=plan.name,
     )
@@ -318,6 +345,33 @@ def _distribute_donations(
     for asset, team_index in zip(donations, order, strict=False):
         team = expansion[team_index]
         out[team.roster_id].append(asset.with_roster(team.roster_id))
+    return out
+
+
+def _distribute_development(
+    plan: ExposurePlan, expansion: Sequence[TeamRoster], draft_order: DraftOrder
+) -> dict[int, list[Asset]]:
+    """Share the development nominations out, best first, in draft order.
+
+    Every nominated extra is taken — the whole point of the slot is that these
+    assets change hands — so this is a distribution rather than a selection.
+    Players land on the taxi squad and picks stay picks, which keeps them out
+    of the starter/bench maths downstream.
+    """
+    assets = plan.development_pool()
+    out: dict[int, list[Asset]] = {t.roster_id: [] for t in expansion}
+    if not assets or not expansion:
+        return out
+
+    n = len(expansion)
+    rounds = -(-len(assets) // n)
+    order = replace(draft_order, randomize_first_round=False).sequence(
+        n, rounds, pool=DEVELOPMENT_POOL
+    )
+    for asset, team_index in zip(assets, order, strict=False):
+        team = expansion[team_index]
+        group = AssetGroup.PICK if asset.is_pick else AssetGroup.TAXI
+        out[team.roster_id].append(asset.with_group(group))
     return out
 
 

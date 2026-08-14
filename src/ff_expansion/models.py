@@ -133,6 +133,10 @@ class Asset:
     pick_id: DraftPickId | None = None
     is_replacement: bool = False
     """True for synthetic zero-value filler used when a roster is short."""
+    years_experience: int | None = None
+    """Completed NFL seasons; ``0`` for an incoming rookie. ``None`` if unknown."""
+    draft_year: int | None = None
+    """NFL draft class, if known — a steadier signal than ``years_experience``."""
 
     @property
     def is_player(self) -> bool:
@@ -178,6 +182,10 @@ class LeagueSettings:
     """Bonus PPR points per TE reception (0.0 when the league has no premium)."""
     ppr: float
     draft_rounds: int
+    taxi_years: int = 0
+    """Completed NFL seasons a player may have and still sit on the taxi squad."""
+    taxi_allow_vets: bool = False
+    """When set, the league lets anyone onto the taxi squad regardless of age."""
     scoring_settings: dict[str, float] = field(default_factory=dict, repr=False)
     raw: dict = field(default_factory=dict, repr=False)
 
@@ -198,6 +206,27 @@ class LeagueSettings:
     def active_roster_size(self) -> int:
         """Alias of :attr:`normalized_roster_size`, kept for readability."""
         return self.normalized_roster_size
+
+    def is_taxi_eligible(self, asset: Asset) -> bool:
+        """Could this player be stashed on the taxi squad?
+
+        Sleeper allows players within ``taxi_years`` completed seasons, unless
+        ``taxi_allow_vets`` opens it to everyone. Draft class is preferred over
+        the experience count where both are known, since fantasycalc reports
+        experience as of its own snapshot. A player whose experience is unknown
+        is treated as ineligible rather than guessed into eligibility.
+        """
+        if not asset.is_player:
+            return False
+        if self.taxi_allow_vets:
+            return True
+        if not self.taxi_slots:
+            return False
+        if asset.draft_year is not None and self.season:
+            return asset.draft_year >= self.season - self.taxi_years
+        if asset.years_experience is not None:
+            return asset.years_experience <= self.taxi_years
+        return False
 
     def slot_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}

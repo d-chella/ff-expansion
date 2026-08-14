@@ -17,9 +17,8 @@ uv run jupyter lab
 ```
 
 Run `notebooks/00_load_league.ipynb` first — it fetches the league, saves the raw
-payloads under `data/league/`, and plots the current rosters. The five scenario
-notebooks each analyze one exposure rule across every roster target, reading
-that saved snapshot and never touching the network:
+payloads under `data/league/`, and plots the current rosters. Every other
+notebook reads that saved snapshot and never touches the network:
 
 | Notebook | Exposure rule |
 |---|---|
@@ -27,8 +26,16 @@ that saved snapshot and never touching the network:
 | `01_protect_no_cap.ipynb` | protect a starting lineup, no cap on losses |
 | `02_protect_capped.ipynb` | the same, capped at an even share of losses |
 | `03_nominate_no_floor.ipynb` | nominate an equal number, no value floor |
-| `04_nominate_combined_baseline.ipynb` | equal number clearing a combined floor |
-| `05_nominate_two_pools.ipynb` | separate starter and bench sets, each to its floor |
+| `04_nominate_starter_baseline.ipynb` | equal number clearing the starter baseline |
+| `05_nominate_per_position.ipynb` | one per position clearing the starter baseline, capped |
+| `06_free_agency.ipynb` | the base case: what free agency alone can build |
+
+**The base case.** The expansion draft fills a **starting lineup only**; the new
+teams build their benches out of the free-agent pool. Notebook 06 is the
+evidence — free agency cannot come close to a real starting lineup, but it
+produces a bench within a few percent of the weakest existing one. So the five
+exposure rules all run at a starters-only roster target and ask the league only
+for the part free agency cannot supply.
 
 ```python
 from ff_expansion import (
@@ -60,7 +67,7 @@ print(compare_scenarios(outcomes))
 
 The league id and expansion size are always parameters — nothing league-specific
 is baked into `src/`. `ExpansionConfig.from_env()` reads `FF_LEAGUE_ID`,
-`FF_NEW_TEAMS` and `FF_CACHE_DIR`. Baselines sit `DEFAULT_DISCOUNT_PCT` (15%)
+`FF_NEW_TEAMS` and `FF_CACHE_DIR`. Baselines sit `DEFAULT_DISCOUNT_PCT` (20%)
 below the weakest current team unless you pass your own `DiscountFactor`.
 
 ### Sharing one fetch across notebooks
@@ -118,8 +125,10 @@ team is an outlier.
 
 ## The scenario grid
 
-Two decisions are independent, so the analysis is a grid: **how players are
-exposed** x **how many players the new teams draft**.
+Two decisions are independent, so the machinery is a grid: **how players are
+exposed** x **how many players the new teams draft**. The notebooks fix the
+second axis at a starting lineup (see the base case above), but the grid runner
+still crosses both, so any other roster target is one dict entry away.
 
 ```python
 from ff_expansion import STANDARD_EXPOSURES, RosterTarget, run_scenario_grid
@@ -149,17 +158,65 @@ a strategy factory, and a loss cap:
 | 1 | Protect a starting lineup (or top N); the rest is takeable | none | none |
 | 2 | The same, capped at an even share of losses | none | equal share |
 | 3 | Each team nominates an equal number of players | none | none |
-| 4 | Equal number reaching a combined floor | `(starter + bench baseline) / teams` | none |
-| 5 | Two sets — starters and bench — each to its own floor | `starter baseline / teams`, `bench baseline / teams` | none |
+| 4 | Equal number reaching the starter baseline | `starter baseline / teams` | none |
+| 5 | One at each of QB/RB/WR/TE, plus a taxi-eligible player or future pick | positional baseline | equal share |
 
-Rules 3–5 size the ask so the pool exactly fills the new rosters:
-`new_teams x roster_size / existing_teams`, rounded up. Rule 5 splits that into a
-starter set (sized by the new starting lineups) and a bench set (sized by the
-bench slots being filled), so a starters-only draft asks for no bench set at all.
+Rule 5 applies a positional quota *and* a value floor at once: one player at
+each of QB/RB/WR/TE plus a **development asset** — a taxi-eligible player or a
+pick in next year's rookie draft — the five together clearing the **positional
+baseline**. The quota guarantees the pool can field a lineup — no manager can hide behind a
+roster that happens to be thin somewhere — and the floor stops anyone satisfying
+it with four bench-warmers. Among the sets meeting both, the cheapest wins. It
+nominates four per team against a cap of three, so every manager keeps one of
+their own nominees and none of them knows which.
 
-All five draw from the same pool — the normalized roster, taxi excluded — so the
-grid compares like with like. Taxi players are cheap, and letting only some rules
-reach them would make those rules look artificially painless.
+The quota outranks the value ceiling — a team whose only tight end is expensive
+nominates that tight end anyway — because a pool missing a position outright is
+the failure the rule exists to prevent. Where the ceiling instead makes the
+floor unreachable, the ceiling wins and the shortfall is reported.
+
+The development asset counts toward the same floor, which is its purpose: a
+fifth asset carrying part of the load means the four starters carry less, so the
+average nomination gets cheaper while the league collects exactly as much. Set
+`development_slot=False` to drop it, or `development_pick_seasons` to accept
+picks from other years. Taxi eligibility comes from the league's own
+`taxi_years` / `taxi_allow_vets` settings.
+
+`target_mode="starter-share"` swaps the floor for rule 4's, which is what
+notebook 05 runs the two of them side by side against.
+
+**The positional baseline** (`Baselines.positional_baseline`) is the weakest
+team's average starter at each position, added up. Each team averages its own
+starters at a position and the lowest of those is that position's floor, so the
+four can come from four different teams — no single team need be that thin
+everywhere. Players count under their own position regardless of the slot they
+fill: a QB starting in SUPER_FLEX averages into QB, a RB or WR in a FLEX into RB
+or WR. Same reference point as the other two baselines — the league floor, not
+its average — so all three describe the least the league can be asked for.
+
+Rules 3 and 4 size the ask so the pool exactly fills the new rosters:
+`new_teams x roster_size / existing_teams`, rounded up. Two further constraints
+apply to them (rule 5 takes only the second, and the protect rules neither):
+
+- each team must expose at least one QB if it has one — a Superflex fix,
+  without which a pool can run dry at the position and leave an expansion team
+  unable to fill its lineup;
+- no player worth more than `DEFAULT_NOMINATION_CEILING` (5,000) is nominated,
+  because nobody exposes a franchise cornerstone. Pass
+  `STANDARD_EXPOSURES(value_ceiling=None)` to lift it. Where the two collide —
+  a team whose only quarterbacks are above the ceiling — the ceiling wins and
+  the QB requirement is dropped for that team.
+
+At the starters-only target the bench share of the floor is zero, which is why
+rule 4 covers what were previously separate combined-baseline and two-pool
+rules. `TwoPoolNominateStrategy` is still there for anyone running a
+bench-filling target by hand.
+
+The nomination rules draw from the normalized roster **and the taxi squad** — a
+manager stashing a cheap prospect there can nominate them. The protect rules do
+not, since taxi players sit outside the active roster entirely. Worth
+remembering when comparing the two families: taxi players are cheap, so the
+nomination rules have somewhere cheaper to go.
 
 `ExposureScenario` is not a closed set; build your own from any strategy:
 
@@ -227,9 +284,23 @@ in the tests.
 
 ## Draft and free agency
 
-`simulate_expansion_draft` runs snake or linear order, takes the best available
-asset nudged toward unfilled starting slots, and refuses picks that would strand
-a lineup slot it still had the players for. `max_losses_per_team` caps how many
+`simulate_expansion_draft` takes the best available asset nudged toward unfilled
+starting slots, and refuses picks that would strand a lineup slot it still had
+the players for. `DraftOrder(style=...)` picks the rotation:
+
+| style | two-team order |
+|---|---|
+| `"snake"` | 1, 2, 2, 1, 1, 2, 2, 1, … |
+| `"linear"` | 1, 2, 1, 2, 1, 2, … |
+| `"partial-snake"` | 1, 2, 2, 1, 2, 1, 2, … |
+
+`"partial-snake"` (the notebooks' default) turns once and then alternates: team
+1 picks first, team 2 picks second and third, and it stays regular from there.
+
+The new teams pick from more than one pool, and `sequence(..., pool=n)` rotates
+who opens each: the lineup draft (`LINEUP_POOL`), the development round
+(`DEVELOPMENT_POOL`) and free agency (`FREE_AGENCY_POOL`). With two teams that
+alternates 1, 2, 1 — so whoever opens the draft does not also open the extras. `max_losses_per_team` caps how many
 players any one team loses — once a team hits the cap its remaining exposed
 players come off the board. Donated picks/taxi bypass the draft and go straight
 to the new teams, spread by value.
@@ -259,11 +330,26 @@ of the pool. Pass `rookies_in_free_agency=True` to `load_league` to include them
 `min_value_lost` — a zero there means some team gave up nothing at all.
 
 `ff_expansion.plotting` renders the matching charts — `plot_team_values`,
-`plot_starter_bench_baselines`, `plot_value_lost`, `plot_before_after`,
+`plot_starter_bench_baselines`, `plot_starter_bench_values`,
+`plot_positional_starter_values`, `plot_value_with_extras`, `plot_value_lost`,
 `plot_expansion_vs_existing`, `plot_losses` (players and value side by side),
 `plot_scenario_comparison`, `plot_scenario_grid`, and `expansion_dashboard` for
-the whole set. Pass `theme=DARK` for dark-surface
-colors.
+the whole set. Pass `theme=DARK` for dark-surface colors, and
+`anonymize=True` to relabel teams `Current N` / `Expansion N`.
+
+All of them are vertical bar charts, ordered highest-first from the left.
+`plot_positional_starter_values` groups by position with one bar per team
+inside each group, and takes `phase="before"` / `phase="after"` to draw one
+side of a comparison frame at a time.
+
+`plot_value_with_extras` stacks assets held outside the active roster —
+taxi players and picks — on top of the roster bar, **for the expansion teams
+only**. An established taxi squad and years of draft capital would otherwise
+swamp the handful of development assets the new teams pick up.
+
+`save_figure(axes, path)` writes whatever a plotting function returned,
+creating parent directories; the notebooks use it to file every chart under
+`report/<notebook>/`.
 
 ## Layout
 
@@ -284,7 +370,8 @@ src/ff_expansion/
   store.py        save a league locally so several notebooks share one fetch
   reporting.py    pandas views
   plotting.py     matplotlib charts
-notebooks/        00 loads and saves; 01-05 one exposure rule each
+notebooks/        00 loads and saves; 01-05 one exposure rule each; 06 the base case
+report/           figures for the write-up, one subfolder per notebook
 data/league/      saved payloads (gitignored; regenerate with notebook 00)
 tests/            offline; no network calls
 ```

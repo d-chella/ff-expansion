@@ -98,6 +98,8 @@ def parse_league_settings(league: dict[str, Any]) -> LeagueSettings:
         qb_slots=effective_qb_slots(roster_positions),
         te_premium=detect_te_premium(scoring),
         ppr=float(scoring.get("rec", 0.0) or 0.0),
+        taxi_years=int(settings.get("taxi_years", 0) or 0),
+        taxi_allow_vets=bool(settings.get("taxi_allow_vets", 0)),
         draft_rounds=int(settings.get("draft_rounds", 4) or 4),
         scoring_settings=scoring,
         raw=league,

@@ -24,12 +24,14 @@ from .nomination import (
 from .teams import TeamValuation
 
 __all__ = [
+    "DEFAULT_NOMINATION_CEILING",
     "STANDARD_EXPOSURES",
     "STANDARD_SCENARIOS",
     "ExposurePlan",
     "ExposureScenario",
     "ExposureStrategy",
     "NominateCountStrategy",
+    "NominatePerPositionStrategy",
     "NominateValueStrategy",
     "PickDonationTopUp",
     "ProtectStrategy",
@@ -38,6 +40,36 @@ __all__ = [
     "TwoPoolNominateStrategy",
     "build_exposure_plan",
 ]
+
+
+#: Players worth more than this are off the table in every nomination rule.
+#: Nobody is exposing a franchise cornerstone to an expansion draft, and a rule
+#: that assumes they might produces pools no manager would ever agree to. The
+#: ceiling makes that explicit rather than relying on the value floors to be
+#: small enough that it never comes up.
+DEFAULT_NOMINATION_CEILING: float = 5000.0
+
+
+def _under_ceiling(
+    pool: Sequence[Asset], ceiling: float | None, *, min_count: int = 0
+) -> list[Asset]:
+    """``pool`` without the untouchables, keeping at least ``min_count`` assets.
+
+    A team whose cheap players run out still has to nominate its quota, so when
+    the ceiling would leave fewer than ``min_count`` candidates the cheapest of
+    the excluded players are added back. That keeps the count contract intact;
+    it does mean the ceiling is a strong preference rather than an absolute for
+    a roster with no depth.
+    """
+    if ceiling is None:
+        return list(pool)
+    eligible = [a for a in pool if a.value <= ceiling]
+    if len(eligible) >= min_count:
+        return eligible
+    excluded = sorted(
+        (a for a in pool if a.value > ceiling), key=lambda a: (a.value, a.name)
+    )
+    return [*eligible, *excluded[: min_count - len(eligible)]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +191,15 @@ class ScenarioContext:
             "share",
         )
 
+    def positional_floor(self) -> float:
+        """One weakest-team starter at every position, added up.
+
+        Unscaled: this is already a per-team ask, priced as what a starting QB,
+        RB, WR and TE are worth on the league's thinnest roster at each, rather
+        than as a share of somebody's whole lineup.
+        """
+        return self.baselines.positional_baseline
+
     def combined_floor(self, roster_target: RosterTarget) -> float:
         """Per-team floor for a single nominated set: starters plus scaled bench.
 
@@ -182,6 +223,13 @@ class TeamExposure:
     exposed: list[Asset] = field(default_factory=list)
     donated: list[Asset] = field(default_factory=list)
     """Picks/taxi handed over outright rather than drafted from."""
+    development: list[Asset] = field(default_factory=list)
+    """The subset of ``exposed`` nominated to the development slot.
+
+    Still part of ``exposed`` — it counts toward the value floor like any other
+    nomination — but drafted separately, after the expansion teams have filled
+    their starting lineups, and valued outside starter/bench.
+    """
     shortfall: float = 0.0
     """How far the exposed set fell short of its target, if at all."""
     note: str = ""
@@ -195,6 +243,16 @@ class TeamExposure:
         return total_value(self.donated)
 
     @property
+    def development_value(self) -> float:
+        return total_value(self.development)
+
+    @property
+    def lineup_exposed(self) -> list[Asset]:
+        """Exposed assets the lineup draft may take — everything but the extras."""
+        extras = {a.asset_id for a in self.development}
+        return [a for a in self.exposed if a.asset_id not in extras]
+
+    @property
     def protected_value(self) -> float:
         return total_value(self.protected)
 
@@ -205,9 +263,11 @@ class TeamExposure:
             "n_protected": len(self.protected),
             "n_exposed": len(self.exposed),
             "n_donated": len(self.donated),
+            "n_development": len(self.development),
             "protected_value": self.protected_value,
             "exposed_value": self.exposed_value,
             "donated_value": self.donated_value,
+            "development_value": self.development_value,
             "shortfall": self.shortfall,
             "note": self.note,
         }
@@ -222,7 +282,24 @@ class ExposurePlan:
     description: str = ""
 
     def pool(self) -> list[Asset]:
-        """All exposed assets, best first."""
+        """Assets the lineup draft picks from, best first.
+
+        Development nominations are excluded — they are drafted in their own
+        round afterwards, so letting the lineup draft take them would spend a
+        starting slot on a future pick.
+        """
+        assets = [a for e in self.by_team.values() for a in e.lineup_exposed]
+        assets.sort(key=lambda a: (-a.value, a.name))
+        return assets
+
+    def development_pool(self) -> list[Asset]:
+        """The development nominations, best first."""
+        assets = [a for e in self.by_team.values() for a in e.development]
+        assets.sort(key=lambda a: (-a.value, a.name))
+        return assets
+
+    def all_exposed(self) -> list[Asset]:
+        """Everything nominated, lineup pool and development slot alike."""
         assets = [a for e in self.by_team.values() for a in e.exposed]
         assets.sort(key=lambda a: (-a.value, a.name))
         return assets
@@ -233,6 +310,10 @@ class ExposurePlan:
     @property
     def pool_value(self) -> float:
         return total_value(self.pool())
+
+    @property
+    def development_value(self) -> float:
+        return total_value(self.development_pool())
 
     @property
     def donated_value(self) -> float:
@@ -325,6 +406,17 @@ class NominateCountStrategy:
     explicit: dict[int, Sequence[str]] | None = None
     """Optional ``{roster_id: [asset_id, ...]}`` override."""
     seed: int = 0
+    require_positions: Sequence[str] = ("QB",)
+    """Positions a team must expose at least one of, if it has any.
+
+    Superflex leagues start two quarterbacks, so a pool that happens to come
+    up short of QBs can leave an expansion team unable to fill its lineup at
+    all. Applies to the ``cheapest``/``best`` policies, which go through the
+    solver; ``explicit`` and ``random`` nominations are manager-driven or
+    illustrative and are left alone.
+    """
+    value_ceiling: float | None = DEFAULT_NOMINATION_CEILING
+    """Players worth more than this are not nominated. ``None`` lifts the cap."""
     name: str = "nominate-count"
 
     def __post_init__(self) -> None:
@@ -344,6 +436,9 @@ class NominateCountStrategy:
         pool = [a for a in pool if not a.is_replacement]
 
         count = self._count(ctx)
+        # Explicit nominations are the manager's own call, so the ceiling does
+        # not second-guess them; every other policy picks from below it.
+        candidates = _under_ceiling(pool, self.value_ceiling, min_count=count)
         if self.explicit and team.roster_id in self.explicit:
             wanted = set(self.explicit[team.roster_id])
             exposed = [a for a in pool if a.asset_id in wanted]
@@ -351,11 +446,25 @@ class NominateCountStrategy:
             import random
 
             rng = random.Random(self.seed + team.roster_id)
-            exposed = rng.sample(pool, min(count, len(pool)))
+            exposed = rng.sample(candidates, min(count, len(candidates)))
         elif self.policy == "best":
-            exposed = list(select_count(pool, count, cheapest=False))
+            exposed = list(
+                select_count(
+                    candidates,
+                    count,
+                    cheapest=False,
+                    require_positions=self.require_positions,
+                )
+            )
         else:
-            exposed = list(select_count(pool, count, cheapest=True))
+            exposed = list(
+                select_count(
+                    candidates,
+                    count,
+                    cheapest=True,
+                    require_positions=self.require_positions,
+                )
+            )
 
         exposed.sort(key=lambda a: (-a.value, a.name))
         exposed_ids = {a.asset_id for a in exposed}
@@ -401,6 +510,34 @@ class NominateValueStrategy:
     count_for: RosterTarget | None = None
     """Derive the count from what the expansion rosters need."""
     resolution: float = 25.0
+    require_positions: Sequence[str] = ("QB",)
+    """Positions a team must expose at least one of, if it has any.
+
+    Superflex leagues start two quarterbacks, so a pool that happens to come
+    up short of QBs can leave an expansion team unable to fill its lineup at
+    all. Solved by enumerating candidates at the required position rather than
+    always forcing the cheapest one, since a pricier QB can sometimes let the
+    rest of the set clear the value floor for less overall.
+    """
+    value_ceiling: float | None = DEFAULT_NOMINATION_CEILING
+    """Players worth more than this are not nominated. ``None`` lifts the cap.
+
+    The ceiling is applied before the floor is solved, so a team short on
+    mid-priced depth reaches the floor with more bodies rather than one star.
+    If that makes the floor unreachable the shortfall is reported as usual —
+    the ceiling wins, because a rule that hands over untouchables is not one
+    the league would adopt.
+    """
+    development_slot: bool = False
+    """Ask for one extra asset on top of ``count``, not tied to a position.
+
+    It must be a taxi-eligible player or a pick from
+    ``development_pick_seasons``, and it counts toward the same floor — so the
+    players nominated alongside it can be cheaper for the same total.
+    """
+    development_pick_seasons: Sequence[int] | None = None
+    """Pick seasons the development slot accepts. ``None`` means the season
+    after the league's current one — next year's rookie draft."""
     name: str = "nominate-value"
 
     def __post_init__(self) -> None:
@@ -436,33 +573,271 @@ class NominateValueStrategy:
 
         target = self._target(ctx)
         count = self._count(ctx)
-        if count is not None:
-            selection = select_exact_count(
-                pool, count, target=target, resolution=self.resolution
-            )
-            note = (
-                f"{count} players, floor {target:,.0f}, exposed {selection.value:,.0f}"
-            )
-        else:
-            selection = select_to_target(
-                pool, target, resolution=self.resolution, max_count=self.max_count
-            )
-            note = f"target {target:,.0f}, exposed {selection.value:,.0f}"
+        candidates = _under_ceiling(pool, self.value_ceiling, min_count=count or 0)
 
-        exposed = list(selection.assets)
+        development = (
+            _development_candidates(
+                team, ctx, self.development_pick_seasons, self.value_ceiling
+            )
+            if self.development_slot
+            else []
+        )
+        # The extra asset is fixed first and the rest solved against what is
+        # left of the floor, once per candidate — it has no position, so it
+        # cannot be folded into the solver's own constraints.
+        best: tuple[tuple[int, float], list[Asset], Asset | None] | None = None
+        for extra in development or [None]:
+            extra_id = extra.asset_id if extra else None
+            remaining = [a for a in candidates if a.asset_id != extra_id]
+            reduced = max(0.0, target - (extra.value if extra else 0.0))
+            if count is not None:
+                selection = select_exact_count(
+                    remaining,
+                    count,
+                    target=reduced,
+                    resolution=self.resolution,
+                    require_positions=self.require_positions,
+                )
+            else:
+                selection = select_to_target(
+                    remaining,
+                    reduced,
+                    resolution=self.resolution,
+                    max_count=self.max_count,
+                    require_positions=self.require_positions,
+                )
+            chosen = [*selection.assets, *([extra] if extra else [])]
+            value = total_value(chosen)
+            key = (0 if value >= target else 1, value)
+            if best is None or key < best[0]:
+                best = (key, chosen, extra)
+
+        assert best is not None
+        _, exposed, extra = best
+        exposed.sort(key=lambda a: (-a.value, a.name))
+        value = total_value(exposed)
+        if count is not None:
+            note = f"{len(exposed)} assets, floor {target:,.0f}, exposed {value:,.0f}"
+        else:
+            note = f"target {target:,.0f}, exposed {value:,.0f}"
+        if extra:
+            note += f" (+ {extra.name})"
+
         exposed_ids = {a.asset_id for a in exposed}
         protected = [a for a in pool if a.asset_id not in exposed_ids]
         return _exposure(
             team,
             protected=protected,
             exposed=exposed,
-            shortfall=selection.shortfall,
+            development=[extra] if extra else [],
+            shortfall=max(0.0, target - value),
             note=note,
         )
 
 
 # ---------------------------------------------------------------------------
-# Strategy 4: two nominated sets, one per baseline.
+# Strategy 4: one nominated player at each position, clearing a value floor.
+# ---------------------------------------------------------------------------
+
+
+def _covering_candidates(
+    pool: Sequence[Asset],
+    positions: Sequence[str],
+    ceiling: float | None,
+) -> tuple[list[Asset], list[str]]:
+    """Everything under ``ceiling``, plus the cheapest player at any position
+    the ceiling would otherwise wipe out.
+
+    Returns the candidates and the positions the team simply has nobody at.
+    Without the add-back a team whose only tight end is expensive would quietly
+    nominate no tight end, and the pool would be missing a position — the exact
+    failure this rule exists to prevent. The quota therefore outranks the
+    ceiling, but only by the one player it takes to satisfy it.
+    """
+    candidates = {a.asset_id: a for a in _under_ceiling(pool, ceiling)}
+    missing: list[str] = []
+    for position in positions:
+        at_position = [a for a in pool if a.position == position]
+        if not at_position:
+            missing.append(position)
+            continue
+        for asset in _under_ceiling(at_position, ceiling, min_count=1):
+            candidates.setdefault(asset.asset_id, asset)
+    return list(candidates.values()), missing
+
+
+def _development_candidates(
+    team: TeamValuation,
+    ctx: ScenarioContext,
+    pick_seasons: Sequence[int] | None,
+    ceiling: float | None,
+) -> list[Asset]:
+    """Taxi-eligible players and qualifying picks, one kept per distinct value.
+
+    Assets worth the same are interchangeable to the solver, so keeping one of
+    each value stops a roster holding six identical future picks from
+    multiplying the search for nothing. ``pick_seasons`` defaults to the season
+    after the league's current one — next year's rookie draft.
+    """
+    seasons = pick_seasons
+    if seasons is None:
+        seasons = (ctx.settings.season + 1,) if ctx.settings.season else ()
+    wanted = set(seasons)
+
+    candidates = [
+        a
+        for a in (*team.normalized_players, *team.taxi)
+        if not a.is_replacement and ctx.settings.is_taxi_eligible(a)
+    ]
+    candidates += [a for a in team.picks if a.pick_id and a.pick_id.season in wanted]
+    candidates = _under_ceiling(candidates, ceiling, min_count=1)
+
+    by_value: dict[float, Asset] = {}
+    for asset in sorted(candidates, key=lambda a: (a.value, a.name)):
+        by_value.setdefault(asset.value, asset)
+    return list(by_value.values())
+
+
+@dataclass(slots=True)
+class NominatePerPositionStrategy:
+    """Each team nominates one player at every position, clearing a value floor.
+
+    Two constraints at once, where the other nomination rules apply one:
+
+    - **positional** — one QB, one RB, one WR and one TE, so the pool can always
+      field a lineup and no manager can hide behind a roster that happens to be
+      thin somewhere;
+    - **value** — the four together must clear ``target`` (by default each
+      team's share of the starter baseline, the same floor
+      :class:`NominateValueStrategy` uses), so nobody satisfies the quota with
+      four bench-warmers.
+
+    Among the sets that satisfy both, the cheapest wins: managers still act in
+    self-interest, they just have less room to do it in. A team with nobody at a
+    position nominates one fewer player — it cannot give up what it does not
+    have — and its floor is unchanged, so the remaining nominees carry it.
+
+    With ``development_slot`` set the quota gains a fifth, position-free
+    nomination: a taxi-eligible player or a future pick. It counts toward the
+    same floor, which is the point of it — a fifth asset carrying part of the
+    load means the four starters need to carry less, so the average nomination
+    gets cheaper without the league collecting any less.
+
+    The quota produces more players per team than the draft needs, which is
+    also the point: pair it with a loss cap so each manager gives up only some
+    of what they nominated, and nobody knows in advance which.
+    """
+
+    positions: Sequence[str] = ("QB", "RB", "WR", "TE")
+    target: float | None = None
+    """Explicit value floor for the whole set; overrides ``target_mode``."""
+    target_mode: str = "positional"
+    """Which floor the nominated set has to clear.
+
+    - ``"positional"`` — :meth:`ScenarioContext.positional_floor`, the weakest
+      team's average starter at each position added up. Priced to the shape of
+      the ask: four players, one per position.
+    - ``"starter-share"`` — :meth:`ScenarioContext.starter_floor`, the same
+      floor :class:`NominateValueStrategy` uses: a share of the weakest team's
+      whole starting lineup. Directly comparable with rule 4.
+    """
+    include_taxi: bool = True
+    development_slot: bool = True
+    """Ask for one extra asset that is not tied to a position.
+
+    It must be a taxi-eligible player or a pick from
+    :attr:`development_pick_seasons`, and its value counts toward the floor.
+    """
+    development_pick_seasons: Sequence[int] | None = None
+    """Pick seasons the development slot accepts. ``None`` means the season
+    after the league's current one — next year's rookie draft."""
+    resolution: float = 25.0
+    value_ceiling: float | None = DEFAULT_NOMINATION_CEILING
+    """Players worth more than this are not nominated. ``None`` lifts the cap.
+
+    Overridden only where a position would otherwise go unrepresented — see
+    :func:`_covering_candidates`.
+    """
+    name: str = "nominate-per-position"
+
+    def _target(self, ctx: ScenarioContext) -> float:
+        if self.target is not None:
+            return self.target
+        if self.target_mode == "positional":
+            return ctx.positional_floor()
+        if self.target_mode == "starter-share":
+            return ctx.starter_floor()
+        raise ValueError("target_mode must be 'positional' or 'starter-share'")
+
+    def build(self, team: TeamValuation, ctx: ScenarioContext) -> TeamExposure:
+        pool = [a for a in team.normalized_players if not a.is_replacement]
+        if self.include_taxi:
+            pool.extend(team.taxi)
+
+        target = self._target(ctx)
+        candidates, missing = _covering_candidates(
+            pool, self.positions, self.value_ceiling
+        )
+        required = tuple(p for p in self.positions if p not in missing)
+
+        development = (
+            _development_candidates(
+                team, ctx, self.development_pick_seasons, self.value_ceiling
+            )
+            if self.development_slot
+            else []
+        )
+        # The development asset is position-free, so it cannot be expressed as
+        # another `require_positions` entry — a taxi-eligible running back would
+        # satisfy the RB slot instead. Fix it first and solve the positional
+        # four against what is left of the floor, once per candidate.
+        # The slot is compulsory where the team has anything to fill it with;
+        # only a team holding neither a taxi-eligible player nor a qualifying
+        # pick nominates the four alone.
+        options = development or [None]
+        best: tuple[tuple[int, float], list[Asset], Asset | None] | None = None
+        for extra in options:
+            extra_id = extra.asset_id if extra else None
+            selection = select_exact_count(
+                [a for a in candidates if a.asset_id != extra_id],
+                len(required),
+                target=max(0.0, target - (extra.value if extra else 0.0)),
+                resolution=self.resolution,
+                require_positions=required,
+            )
+            chosen = [*selection.assets, *([extra] if extra else [])]
+            value = total_value(chosen)
+            # Clearing the floor comes first; among those that do, the cheapest.
+            key = (0 if value >= target else 1, value)
+            if best is None or key < best[0]:
+                best = (key, chosen, extra)
+
+        assert best is not None
+        _, exposed, extra = best
+        exposed.sort(key=lambda a: (-a.value, a.name))
+        exposed_ids = {a.asset_id for a in exposed}
+        protected = [a for a in pool if a.asset_id not in exposed_ids]
+
+        value = total_value(exposed)
+        note = (
+            f"{len(exposed)} assets, one per {'/'.join(required)}"
+            + (f" + {extra.name}" if extra else "")
+            + f", floor {target:,.0f}, exposed {value:,.0f}"
+        )
+        if missing:
+            note += f" (no {', '.join(missing)} on the roster)"
+        return _exposure(
+            team,
+            protected=protected,
+            exposed=exposed,
+            development=[extra] if extra else [],
+            shortfall=max(0.0, target - value),
+            note=note,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Strategy 5: two nominated sets, one per baseline.
 # ---------------------------------------------------------------------------
 
 
@@ -487,6 +862,21 @@ class TwoPoolNominateStrategy:
     count_for: RosterTarget | None = None
     include_taxi_in_bench: bool = True
     resolution: float = 25.0
+    require_positions: Sequence[str] = ("QB",)
+    """Positions a team must expose at least one of, if it has any.
+
+    Superflex leagues start two quarterbacks, so a pool that happens to come
+    up short of QBs can leave an expansion team unable to fill its lineup at
+    all. Asked of the starter set first, since a required position like QB is
+    almost always a starter; falls back to the bench set only if the starter
+    pool has none, and is never asked of both.
+    """
+    value_ceiling: float | None = DEFAULT_NOMINATION_CEILING
+    """Players worth more than this are not nominated. ``None`` lifts the cap.
+
+    Applied to both pools. It bites hardest here: the starter set is drawn from
+    a team's own starting lineup, which is where the expensive players are.
+    """
     name: str = "nominate-two-pool"
 
     def __post_init__(self) -> None:
@@ -519,19 +909,37 @@ class TwoPoolNominateStrategy:
     def build(self, team: TeamValuation, ctx: ScenarioContext) -> TeamExposure:
         starter_target, bench_target = self._targets(ctx)
 
-        starter_pool = [a for a in team.starters if not a.is_replacement]
-        bench_pool = [a for a in team.bench if not a.is_replacement]
+        all_starters = [a for a in team.starters if not a.is_replacement]
+        all_bench = [a for a in team.bench if not a.is_replacement]
         if self.include_taxi_in_bench:
-            bench_pool = [*bench_pool, *team.taxi]
+            all_bench = [*all_bench, *team.taxi]
 
         if self.count_for is not None:
             n_starters = ctx.starter_nominations_per_team()
             n_bench = ctx.bench_nominations_per_team(self.count_for)
+            starter_pool = _under_ceiling(
+                all_starters, self.value_ceiling, min_count=n_starters
+            )
+            bench_pool = _under_ceiling(
+                all_bench, self.value_ceiling, min_count=n_bench
+            )
+            # Ask each required position of the starter set first, falling
+            # back to the bench set only when the starters don't have it, so
+            # nothing is asked of both.
+            starter_positions = tuple(
+                p
+                for p in self.require_positions
+                if any(a.position == p for a in starter_pool)
+            )
+            bench_positions = tuple(
+                p for p in self.require_positions if p not in starter_positions
+            )
             starters = select_exact_count(
                 starter_pool,
                 n_starters,
                 target=starter_target,
                 resolution=self.resolution,
+                require_positions=starter_positions,
             )
             taken = {a.asset_id for a in starters.assets}
             bench = select_exact_count(
@@ -539,6 +947,7 @@ class TwoPoolNominateStrategy:
                 n_bench,
                 target=bench_target if n_bench else 0.0,
                 resolution=self.resolution,
+                require_positions=bench_positions,
             )
             bench_floor = bench_target if n_bench else 0.0
             note = (
@@ -549,11 +958,12 @@ class TwoPoolNominateStrategy:
             shortfall = starters.shortfall + bench.shortfall
         else:
             result = select_two_pools(
-                starter_pool,
-                bench_pool,
+                _under_ceiling(all_starters, self.value_ceiling),
+                _under_ceiling(all_bench, self.value_ceiling),
                 starter_target=starter_target,
                 bench_target=bench_target,
                 resolution=self.resolution,
+                require_positions=self.require_positions,
             )
             exposed = list(result.assets)
             shortfall = result.shortfall
@@ -563,7 +973,9 @@ class TwoPoolNominateStrategy:
             )
 
         exposed_ids = {a.asset_id for a in exposed}
-        everything = [*starter_pool, *bench_pool]
+        # Protected is measured against the whole roster, not just what was
+        # eligible: a player kept back by the ceiling is still kept back.
+        everything = [*all_starters, *all_bench]
         protected = [a for a in everything if a.asset_id not in exposed_ids]
         return _exposure(
             team,
@@ -575,7 +987,7 @@ class TwoPoolNominateStrategy:
 
 
 # ---------------------------------------------------------------------------
-# Strategy 5 (decorator): make up the discount with picks / taxi players.
+# Strategy 6 (decorator): make up the discount with picks / taxi players.
 # ---------------------------------------------------------------------------
 
 
@@ -679,23 +1091,66 @@ class ExposureScenario:
         return None
 
 
-def STANDARD_EXPOSURES(*, protect_count: int | None = None) -> list[ExposureScenario]:
-    """The five exposure rules, ready to run against any roster target.
+def STANDARD_EXPOSURES(
+    *,
+    protect_count: int | None = None,
+    value_ceiling: float | None = DEFAULT_NOMINATION_CEILING,
+) -> list[ExposureScenario]:
+    """The five exposure rules, run against a starters-only roster target.
 
     1. Protect a starting lineup (or ``protect_count`` players), no value floor,
        no cap on what one team can lose.
     2. The same, capped at each team's even share of the pool.
     3. Every team nominates an equal number of players, no value floor.
-    4. Every team nominates an equal number of players reaching the combined
-       starter + bench baseline divided by the number of current teams.
-    5. Every team nominates two sets — a starter set reaching the starter
-       baseline over the current teams, and a bench set sized by the expansion
-       bench slots reaching the bench baseline over the current teams.
+    4. Every team nominates an equal number of players, plus one taxi-eligible
+       player or future pick, together reaching the starter baseline divided by
+       the number of current teams.
+    5. Every team nominates one player at each position, plus one taxi-eligible
+       player or future pick, together clearing the positional baseline and
+       capped at an even share of losses. The quota is five but the cap is
+       three, so every manager keeps some of their own nominees and none of
+       them knows which.
 
-    Every rule draws from the same pool — the normalized roster, starters plus
-    bench, with taxi players excluded — so the grid compares like with like.
-    Taxi players are cheap, so letting only some rules reach them would make
-    those rules look artificially painless.
+    The expansion draft fills starting lineups only; the new teams build their
+    benches out of the free-agent pool afterwards, which they can do about as
+    well as the weakest existing bench. So every rule here is a question about
+    starters, and the value floor in rule 4 is the *starter* baseline — at a
+    starters-only target the bench share of
+    :meth:`ScenarioContext.combined_floor` is zero, which is why one rule now
+    covers what were previously separate combined-baseline and two-pool rules.
+
+    The nomination rules draw from the normalized roster *and* the taxi squad:
+    a manager keeping a cheap prospect stashed there can nominate them, which
+    is how the rule would work in practice. The protect rules do not — they
+    expose whatever falls outside the protected list, and taxi players sit
+    outside the active roster entirely. That asymmetry is worth remembering
+    when comparing them: taxi players are cheap, so the nomination rules have
+    somewhere cheaper to go than the protect rules do.
+
+    Rules 3, 4 and 5 all nominate through the solvers in
+    :mod:`ff_expansion.nomination` and cap nominations at ``value_ceiling``.
+    Rules 3 and 4 carry two extra constraints:
+
+    - each team must expose at least one QB if it has one. This is a
+      Superflex-league fix: with two starting QB slots, a pool that happens to
+      come up short of quarterbacks can leave an expansion team unable to fill
+      its lineup at all;
+    - no player worth more than ``value_ceiling`` is nominated at all
+      (:data:`DEFAULT_NOMINATION_CEILING`), because nobody exposes a franchise
+      cornerstone and a rule that assumes otherwise models a league nobody
+      would join. Pass ``value_ceiling=None`` to lift it.
+
+    The two can collide: a team whose only quarterbacks are above the ceiling
+    exposes none, and the QB requirement is dropped for that team rather than
+    forcing a star out. The ceiling wins.
+
+    Rule 5 resolves that collision the other way, and deliberately: its
+    positional quota outranks the ceiling, so a team whose only tight end is an
+    expensive one nominates that tight end anyway. A pool missing a position
+    outright is exactly the failure the rule exists to prevent.
+
+    The protect rules are not affected by any of it — they expose whatever is
+    outside the protected list, expensive or not, which is the point of them.
     """
 
     def protect(_: RosterTarget) -> ExposureStrategy:
@@ -706,6 +1161,7 @@ def STANDARD_EXPOSURES(*, protect_count: int | None = None) -> list[ExposureScen
         )
 
     label = f"top {protect_count}" if protect_count else "starting lineup"
+    ceiling_label = "any value" if value_ceiling is None else f"{value_ceiling:,.0f}"
     return [
         ExposureScenario(
             name="1. protect, no cap",
@@ -721,22 +1177,42 @@ def STANDARD_EXPOSURES(*, protect_count: int | None = None) -> list[ExposureScen
         ),
         ExposureScenario(
             name="3. nominate, no floor",
-            strategy=lambda t: NominateCountStrategy(count_for=t, include_taxi=False),
-            description="Equal number of players, manager's choice, no value floor.",
+            strategy=lambda t: NominateCountStrategy(
+                count_for=t, include_taxi=True, value_ceiling=value_ceiling
+            ),
+            description=(
+                "Equal number of players, manager's choice, no value floor; "
+                f"a QB if the team has one, nothing over {ceiling_label}."
+            ),
         ),
         ExposureScenario(
-            name="4. nominate to combined baseline",
+            name="4. nominate to starter baseline",
             strategy=lambda t: NominateValueStrategy(
-                count_for=t, target_mode="per_team", target=None, include_taxi=False
+                count_for=t,
+                target_mode="per_team",
+                target=None,
+                include_taxi=True,
+                development_slot=True,
+                value_ceiling=value_ceiling,
             ),
-            description="Equal count reaching (starter + bench baseline) / teams.",
+            description=(
+                "Equal count plus a taxi-eligible player or future pick, "
+                "reaching the starter baseline / teams; a QB if the team has "
+                f"one, nothing over {ceiling_label}."
+            ),
         ),
         ExposureScenario(
-            name="5. nominate two pools",
-            strategy=lambda t: TwoPoolNominateStrategy(
-                count_for=t, target_mode="per_team", include_taxi_in_bench=False
+            name="5. nominate one per position",
+            strategy=lambda _: NominatePerPositionStrategy(
+                include_taxi=True, value_ceiling=value_ceiling
             ),
-            description="Separate starter and bench sets, each to a baseline / teams.",
+            max_losses_per_team="equal-share",
+            description=(
+                "One QB, RB, WR and TE plus a taxi-eligible player or future "
+                "pick, together reaching the positional baseline, capped at an "
+                f"even share of losses; nothing over {ceiling_label} unless it "
+                "is a team's only one."
+            ),
         ),
     ]
 

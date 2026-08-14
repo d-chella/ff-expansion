@@ -117,7 +117,7 @@ class TeamValuation:
 
     @property
     def normalized_value(self) -> float:
-        """Starters + bench. This is "total value excluding picks and taxi"."""
+        """Starters + bench of the normalized top-N roster."""
         return total_value(self.normalized_players)
 
     @property
@@ -134,6 +134,19 @@ class TeamValuation:
 
     @property
     def total_value(self) -> float:
+        """The team's value: the normalized top-N roster, and nothing else.
+
+        Starters + bench only — identical to :attr:`normalized_value`. Taxi
+        players, picks and surplus (active players trimmed off during
+        normalization) are excluded, though each is still reported
+        separately via :attr:`taxi_value`, :attr:`pick_value` and
+        :attr:`surplus_value`. Use :attr:`full_value` for everything the team
+        owns.
+        """
+        return self.normalized_value
+
+    @property
+    def full_value(self) -> float:
         """Everything the team owns: normalized roster, surplus, taxi and picks."""
         return (
             self.normalized_value
@@ -146,16 +159,39 @@ class TeamValuation:
     def players(self) -> list[Asset]:
         return [*self.normalized_players, *self.surplus, *self.taxi]
 
+    @property
+    def extra_value(self) -> float:
+        """Value held outside the active roster: taxi players plus picks.
+
+        For an expansion team this is what the development slot handed over;
+        for an existing team it is whatever taxi and picks they still hold. The
+        same definition either way, so the two are comparable.
+        """
+        return self.taxi_value + self.pick_value
+
+    @property
+    def starter_plus_extra_value(self) -> float:
+        """Starting lineup plus everything held outside the active roster."""
+        return self.starter_value + self.extra_value
+
+    @property
+    def total_plus_extra_value(self) -> float:
+        """Normalized roster plus everything held outside it."""
+        return self.total_value + self.extra_value
+
     def as_row(self) -> dict[str, object]:
         return {
             "roster_id": self.roster_id,
             "team_name": self.team_name,
             "total_value": self.total_value,
-            "roster_value": self.normalized_value,
             "starter_value": self.starter_value,
             "bench_value": self.bench_value,
             "taxi_value": self.taxi_value,
             "pick_value": self.pick_value,
+            "extra_value": self.extra_value,
+            "starter_plus_extra": self.starter_plus_extra_value,
+            "total_plus_extra": self.total_plus_extra_value,
+            "full_value": self.full_value,
             "n_starters": len(self.starters),
             "n_bench": len(self.bench),
             "n_taxi": len(self.taxi),

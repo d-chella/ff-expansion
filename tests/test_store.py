@@ -107,11 +107,11 @@ def saved(tmp_path, league_payload, roster_payload, user_payload, raw_values):
 # ------------------------------------------------------------------ defaults
 
 
-def test_default_discount_is_fifteen_percent():
-    assert DEFAULT_DISCOUNT_PCT == 0.15
+def test_default_discount_is_twenty_percent():
+    assert DEFAULT_DISCOUNT_PCT == 0.2
     config = ExpansionConfig(league_id="x", new_teams=2)
-    assert config.starter_discount.pct == 0.15
-    assert config.bench_discount.pct == 0.15
+    assert config.starter_discount.pct == 0.2
+    assert config.bench_discount.pct == 0.2
 
 
 def test_a_bare_discount_factor_is_still_the_identity():
@@ -125,7 +125,7 @@ def test_discounts_can_still_be_overridden():
         league_id="x", new_teams=2, starter_discount=DiscountFactor(pct=0.05)
     )
     assert config.starter_discount.pct == 0.05
-    assert config.bench_discount.pct == 0.15
+    assert config.bench_discount.pct == 0.2
 
 
 # --------------------------------------------------------------------- save

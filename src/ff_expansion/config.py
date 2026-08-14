@@ -25,7 +25,7 @@ __all__ = [
 #: How far below the weakest current team the baselines sit by default.
 #: A bare ``DiscountFactor()`` remains the no-discount identity; this is what an
 #: :class:`ExpansionConfig` applies when no discount is given.
-DEFAULT_DISCOUNT_PCT = 0.15
+DEFAULT_DISCOUNT_PCT = 0.2
 
 
 def default_discount() -> DiscountFactor:
@@ -163,29 +163,60 @@ class RosterTarget:
 class DraftOrder:
     """Expansion draft order.
 
-    ``style`` is ``"snake"`` (serpentine) or ``"linear"`` (same order each
-    round). ``seed`` only matters when ``randomize_first_round`` is set.
+    Three styles:
+
+    - ``"snake"`` — serpentine, reversing every round.
+    - ``"linear"`` — the same order every round.
+    - ``"partial-snake"`` — one snake turn, then straight alternation. With two
+      teams that reads: team 1 picks first, team 2 picks second and third, and
+      from there they alternate. The single turn hands back most of the first
+      pick's advantage; going straight afterwards keeps the rest of the draft
+      predictable instead of flipping every round.
+
+    ``partial-snake`` is the default: it is the fairest of the three over an odd
+    number of picks, and every scenario in this project uses it.
+
+    ``seed`` only matters when ``randomize_first_round`` is set.
     """
 
-    style: str = "snake"
+    style: str = "partial-snake"
     randomize_first_round: bool = False
     seed: int | None = None
 
     def __post_init__(self) -> None:
-        if self.style not in {"snake", "linear"}:
-            raise ValueError("DraftOrder.style must be 'snake' or 'linear'")
+        if self.style not in {"snake", "linear", "partial-snake"}:
+            raise ValueError(
+                "DraftOrder.style must be 'snake', 'linear' or 'partial-snake'"
+            )
 
-    def sequence(self, num_expansion_teams: int, rounds: int) -> list[int]:
-        """Flat list of expansion-team indices, one per overall pick."""
+    def sequence(
+        self, num_expansion_teams: int, rounds: int, *, pool: int = 0
+    ) -> list[int]:
+        """Flat list of expansion-team indices, one per overall pick.
+
+        ``pool`` rotates who opens: pool 0 starts with the first team, pool 1
+        with the second, and so on. Every pool the new teams pick from — the
+        lineup draft, the development round, free agency — is a separate pool,
+        so no team opens all of them.
+        """
         base = list(range(num_expansion_teams))
         if self.randomize_first_round:
             import random
 
             random.Random(self.seed).shuffle(base)
+        if num_expansion_teams:
+            offset = pool % num_expansion_teams
+            base = base[offset:] + base[:offset]
+        reverse = list(reversed(base))
         order: list[int] = []
         for rnd in range(rounds):
-            if self.style == "snake" and rnd % 2 == 1:
-                order.extend(reversed(base))
+            if self.style == "snake":
+                order.extend(reverse if rnd % 2 else base)
+            elif self.style == "partial-snake":
+                # Round 1 forward, then every later round reversed: the turn at
+                # the end of round 1 gives the last team back-to-back picks,
+                # after which the order simply repeats.
+                order.extend(base if rnd == 0 else reverse)
             else:
                 order.extend(base)
         return order

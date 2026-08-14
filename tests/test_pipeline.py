@@ -145,7 +145,7 @@ def test_dashboard_renders_in_both_themes(outcome, analysis, theme, tmp_path):
         "team_values_before",
         "baselines",
         "value_lost",
-        "before_after",
+        "losses",
         "expansion_vs_existing",
     }
     paths = dash.savefig(tmp_path / theme.surface.lstrip("#"))

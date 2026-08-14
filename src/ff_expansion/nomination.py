@@ -51,6 +51,64 @@ class Selection:
         return iter(self.assets)
 
 
+def _better_selection(a: Selection, b: Selection) -> bool:
+    """True if ``a`` beats ``b`` as a candidate answer to a nomination problem.
+
+    Feasible beats infeasible outright; among feasible selections the cheaper
+    one wins, and among infeasible ones the one with the smaller shortfall.
+    """
+    if a.feasible != b.feasible:
+        return a.feasible
+    if a.feasible:
+        return a.value < b.value
+    return a.shortfall < b.shortfall
+
+
+def _select_with_positions(
+    pool: Sequence[Asset],
+    positions: Sequence[str],
+    key: Callable[[Asset], float] | None,
+    *,
+    target: float,
+    base: Callable[[Sequence[Asset]], Selection],
+    reduce: Callable[[Asset, Sequence[Asset], Sequence[str], float], Selection],
+) -> Selection:
+    """Force one asset per required position without giving up optimality.
+
+    Forcing the *cheapest* asset at a required position is not the same as
+    forcing the one that leads to the cheapest overall selection — a slightly
+    pricier one can let the rest of the set clear the target much more
+    cheaply. So every candidate at the next required position is tried:
+    ``reduce`` solves the remaining problem with that candidate spoken for
+    (its cost and cardinality already accounted for) and the remaining
+    positions still to satisfy, and the cheapest result across all candidates
+    wins. A position with no eligible candidate in ``pool`` is dropped rather
+    than failing the whole selection.
+    """
+    if not positions:
+        return base(pool)
+    pos, *rest = positions
+    value_of = key or (lambda a: a.value)
+    candidates = [a for a in pool if a.position == pos]
+    if not candidates:
+        return _select_with_positions(
+            pool, rest, key, target=target, base=base, reduce=reduce
+        )
+
+    best: Selection | None = None
+    for candidate in candidates:
+        remaining = [a for a in pool if a.asset_id != candidate.asset_id]
+        sub = reduce(candidate, remaining, rest, value_of(candidate))
+        assets = tuple(
+            sorted((candidate, *sub.assets), key=lambda a: (-value_of(a), a.name))
+        )
+        combined = Selection(assets=assets, target=target, feasible=sub.feasible)
+        if best is None or _better_selection(combined, best):
+            best = combined
+    assert best is not None
+    return best
+
+
 def select_to_target(
     pool: Sequence[Asset],
     target: float,
@@ -60,6 +118,7 @@ def select_to_target(
     resolution: float = 25.0,
     prefer_fewer: bool = True,
     key: Callable[[Asset], float] | None = None,
+    require_positions: Sequence[str] = (),
 ) -> Selection:
     """Smallest-value subset of ``pool`` whose value reaches ``target``.
 
@@ -75,7 +134,38 @@ def select_to_target(
 
     If the whole pool cannot reach ``target``, the entire pool is returned with
     ``feasible=False`` — the caller decides whether to top up with picks.
+
+    ``require_positions`` asks for at least one asset at each listed position,
+    if the pool has one. See :func:`_select_with_positions` for how that is
+    solved without giving up optimality.
     """
+    if max_count != 0 and require_positions:
+        return _select_with_positions(
+            pool,
+            require_positions,
+            key,
+            target=target,
+            base=lambda p: select_to_target(
+                p,
+                target,
+                max_count=max_count,
+                min_count=min_count,
+                resolution=resolution,
+                prefer_fewer=prefer_fewer,
+                key=key,
+            ),
+            reduce=lambda candidate, remaining, rest, value: select_to_target(
+                remaining,
+                target - value,
+                max_count=None if max_count is None else max(0, max_count - 1),
+                min_count=max(0, min_count - 1),
+                resolution=resolution,
+                prefer_fewer=prefer_fewer,
+                key=key,
+                require_positions=rest,
+            ),
+        )
+
     value_of = key or (lambda a: a.value)
     eligible = [a for a in pool if value_of(a) >= 0]
     if target <= 0:
@@ -146,6 +236,7 @@ def select_exact_count(
     target: float = 0.0,
     resolution: float = 25.0,
     key: Callable[[Asset], float] | None = None,
+    require_positions: Sequence[str] = (),
 ) -> Selection:
     """The cheapest subset of exactly ``count`` players that reaches ``target``.
 
@@ -162,11 +253,33 @@ def select_exact_count(
     Candidates are enumerated over discretized sums but every one is scored on
     its *real* value before being accepted, so the result never lands short of
     ``target`` through rounding and ``feasible`` is exact.
+
+    ``require_positions`` asks for at least one asset at each listed position,
+    if the pool has one; see :func:`_select_with_positions`. A count of zero
+    leaves no room for the requirement, which is then dropped.
     """
     value_of = key or (lambda a: a.value)
+    if count > 0 and require_positions:
+        return _select_with_positions(
+            pool,
+            require_positions,
+            key,
+            target=target,
+            base=lambda p: select_exact_count(
+                p, count, target=target, resolution=resolution, key=key
+            ),
+            reduce=lambda candidate, remaining, rest, value: select_exact_count(
+                remaining,
+                count - 1,
+                target=target - value,
+                resolution=resolution,
+                key=key,
+                require_positions=rest,
+            ),
+        )
     items = [a for a in pool if value_of(a) >= 0]
     if count <= 0:
-        return Selection(assets=(), target=target, feasible=True)
+        return Selection(assets=(), target=target, feasible=target <= 0)
 
     def finish(assets: Sequence[Asset], *, feasible: bool) -> Selection:
         ordered = sorted(assets, key=lambda a: (-value_of(a), a.name))
@@ -222,11 +335,40 @@ def select_exact_count(
 
 
 def select_count(
-    pool: Sequence[Asset], count: int, *, cheapest: bool = True
+    pool: Sequence[Asset],
+    count: int,
+    *,
+    cheapest: bool = True,
+    require_positions: Sequence[str] = (),
 ) -> Selection:
-    """Nominate a fixed number of players — the cheapest ``count`` by default."""
-    ordered = sorted(pool, key=lambda a: (a.value if cheapest else -a.value, a.name))
-    picked = ordered[:count]
+    """Nominate a fixed number of players — the cheapest ``count`` by default.
+
+    There is no value floor here, so unlike :func:`select_exact_count` there is
+    no tension to enumerate over: the cheapest (or priciest, if
+    ``cheapest=False``) qualifying player at each required position is simply
+    forced in, then the rest of the count is filled the same way as always.
+    """
+
+    def rank(a: Asset) -> tuple[float, str]:
+        return (a.value if cheapest else -a.value, a.name)
+
+    forced: list[Asset] = []
+    forced_ids: set[str] = set()
+    if count > 0:
+        for pos in require_positions:
+            candidates = [
+                a for a in pool if a.position == pos and a.asset_id not in forced_ids
+            ]
+            if not candidates:
+                continue
+            chosen = min(candidates, key=rank)
+            forced.append(chosen)
+            forced_ids.add(chosen.asset_id)
+            if len(forced) >= count:
+                break
+
+    remaining = sorted((a for a in pool if a.asset_id not in forced_ids), key=rank)
+    picked = forced + remaining[: max(0, count - len(forced))]
     picked.sort(key=lambda a: (-a.value, a.name))
     return Selection(
         assets=tuple(picked),
@@ -269,19 +411,38 @@ def select_two_pools(
     resolution: float = 25.0,
     max_starters: int | None = None,
     max_bench: int | None = None,
+    require_positions: Sequence[str] = (),
 ) -> TwoPoolSelection:
     """Nominate one set against the starter baseline and one against the bench.
 
     The sets are kept disjoint: the starter set is solved first from
     ``starter_pool``, then anything it consumed is removed from ``bench_pool``
     before the bench set is solved.
+
+    ``require_positions`` is asked of the starter set first, since in a
+    Superflex league a required position like QB is almost always a starter.
+    A position missing from the starter pool falls back to the bench set, and
+    each position is only asked of one pool, so nothing is double-counted.
     """
+    starter_positions = tuple(
+        p for p in require_positions if any(a.position == p for a in starter_pool)
+    )
+    bench_positions = tuple(p for p in require_positions if p not in starter_positions)
+
     starters = select_to_target(
-        starter_pool, starter_target, resolution=resolution, max_count=max_starters
+        starter_pool,
+        starter_target,
+        resolution=resolution,
+        max_count=max_starters,
+        require_positions=starter_positions,
     )
     used = {a.asset_id for a in starters.assets}
     remaining = [a for a in bench_pool if a.asset_id not in used]
     bench = select_to_target(
-        remaining, bench_target, resolution=resolution, max_count=max_bench
+        remaining,
+        bench_target,
+        resolution=resolution,
+        max_count=max_bench,
+        require_positions=bench_positions,
     )
     return TwoPoolSelection(starters=starters, bench=bench)

@@ -188,3 +188,194 @@ def test_loss_order_follows_the_draft(analysis):
     first_hit = result.selections[0].from_roster_id
     assert order[0] == first_hit
     assert len(order) == len(set(order))
+
+
+# ------------------------------------------------------- the partial snake
+
+
+def test_partial_snake_gives_the_second_team_back_to_back_picks():
+    """Team 1 first, team 2 second and third, alternating from there."""
+    assert DraftOrder(style="partial-snake").sequence(2, 9)[:9] == [
+        0,
+        1,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+    ]
+
+
+def test_partial_snake_turns_once_where_a_snake_keeps_turning():
+    partial = DraftOrder(style="partial-snake").sequence(2, 6)
+    snake = DraftOrder(style="snake").sequence(2, 6)
+    assert partial[:4] == snake[:4] == [0, 1, 1, 0]
+    # From there the snake flips back; the partial snake just repeats.
+    assert partial[4:] == [1, 0, 1, 0, 1, 0, 1, 0]
+    assert snake[4:] == [0, 1, 1, 0, 0, 1, 1, 0]
+
+
+def test_partial_snake_generalizes_past_two_teams():
+    assert DraftOrder(style="partial-snake").sequence(3, 3) == [
+        0,
+        1,
+        2,
+        2,
+        1,
+        0,
+        2,
+        1,
+        0,
+    ]
+
+
+def test_unknown_draft_styles_are_rejected():
+    with pytest.raises(ValueError, match="partial-snake"):
+        DraftOrder(style="zigzag")
+
+
+def test_partial_snake_splits_a_nine_pick_draft_four_five(analysis):
+    outcome = analysis.run(
+        ProtectStrategy(protect_starters=True),
+        roster_target=RosterTarget.starters(),
+        draft_order=DraftOrder(style="partial-snake"),
+    )
+    per_team = sorted(
+        sum(1 for a in t.assets if a.is_player) for t in outcome.draft.expansion_rosters
+    )
+    starters = analysis.settings.starter_count
+    assert sum(per_team) == starters * 2
+    assert per_team == [starters, starters]
+
+
+# --------------------------------------------------- the development round
+
+
+def _per_position_plan(analysis, **kwargs):
+    from ff_expansion.scenarios import NominatePerPositionStrategy
+
+    return build_exposure_plan(
+        NominatePerPositionStrategy(value_ceiling=None, **kwargs),
+        analysis.snapshot.valuations,
+        analysis.context,
+    )
+
+
+def test_development_assets_are_kept_out_of_the_lineup_pool(analysis):
+    plan = _per_position_plan(analysis)
+    extras = {a.asset_id for a in plan.development_pool()}
+    assert extras, "expected development nominations"
+    assert not extras & {a.asset_id for a in plan.pool()}
+    # They are still part of what each team put up, and of the floor maths.
+    assert extras <= {a.asset_id for a in plan.all_exposed()}
+
+
+def test_every_development_asset_is_drafted(analysis):
+    plan = _per_position_plan(analysis)
+    result = simulate_expansion_draft(
+        plan,
+        analysis.snapshot.rosters,
+        analysis.settings,
+        new_teams=2,
+        roster_target=RosterTarget.starters(),
+    )
+    allocated = {a.asset_id for assets in result.development.values() for a in assets}
+    assert allocated == {a.asset_id for a in plan.development_pool()}
+    # Shared out between the new teams, not dumped on one.
+    counts = [len(v) for v in result.development.values()]
+    assert max(counts) - min(counts) <= 1
+
+
+def test_development_assets_land_outside_the_active_roster(analysis):
+    """Otherwise they would inflate starter or bench value."""
+    from ff_expansion.models import AssetGroup
+
+    plan = _per_position_plan(analysis)
+    result = simulate_expansion_draft(
+        plan,
+        analysis.snapshot.rosters,
+        analysis.settings,
+        new_teams=2,
+        roster_target=RosterTarget.starters(),
+    )
+    for assets in result.development.values():
+        for asset in assets:
+            expected = AssetGroup.PICK if asset.is_pick else AssetGroup.TAXI
+            assert asset.group is expected
+
+    starters = analysis.settings.starter_count
+    for team in result.expansion_rosters:
+        active = [
+            a for a in team.assets if a.is_player and a.group is AssetGroup.ACTIVE
+        ]
+        assert len(active) == starters
+
+
+def test_development_assets_count_as_losses(analysis):
+    plan = _per_position_plan(analysis)
+    result = simulate_expansion_draft(
+        plan,
+        analysis.snapshot.rosters,
+        analysis.settings,
+        new_teams=2,
+        roster_target=RosterTarget.starters(),
+        max_losses_per_team=3,
+    )
+    losses = result.losses_by_team()
+    extras = {a.asset_id for assets in result.development.values() for a in assets}
+    lost_ids = {a.asset_id for assets in losses.values() for a in assets}
+    assert extras <= lost_ids
+    # The cap governs the lineup draft; the development slot is on top of it.
+    for assets in losses.values():
+        from_lineup = [a for a in assets if a.asset_id not in extras]
+        assert len(from_lineup) <= 3
+
+
+def test_each_pool_starts_with_a_different_team():
+    """Nobody should open every pool the new teams pick from."""
+    order = DraftOrder()
+    assert order.sequence(2, 3, pool=0)[0] == 0
+    assert order.sequence(2, 3, pool=1)[0] == 1
+    # Two teams, three pools: the rotation wraps, so it alternates 0, 1, 0.
+    assert order.sequence(2, 3, pool=2)[0] == 0
+    # Three teams rotate through all three.
+    assert [order.sequence(3, 2, pool=p)[0] for p in range(3)] == [0, 1, 2]
+
+
+def test_the_development_round_opens_with_the_other_team(analysis):
+    """The lineup draft opens with team 1, so the extras open with team 2."""
+    plan = _per_position_plan(analysis)
+    result = simulate_expansion_draft(
+        plan,
+        analysis.snapshot.rosters,
+        analysis.settings,
+        new_teams=2,
+        roster_target=RosterTarget.starters(),
+    )
+    first_lineup_pick = result.selections[0].expansion_roster_id
+    best_extra = plan.development_pool()[0]
+    first_extra = next(
+        rid
+        for rid, assets in result.development.items()
+        if any(a.asset_id == best_extra.asset_id for a in assets)
+    )
+    assert first_extra != first_lineup_pick
+
+
+def test_free_agency_opens_with_the_lineup_drafters_team_again(analysis):
+    """Pool 2 of three, two teams: the rotation brings it back around."""
+    from ff_expansion.freeagency import run_free_agency
+
+    plan = _per_position_plan(analysis)
+    result = simulate_expansion_draft(
+        plan,
+        analysis.snapshot.rosters,
+        analysis.settings,
+        new_teams=2,
+        roster_target=RosterTarget.starters(),
+    )
+    fa = run_free_agency(result, analysis.snapshot.free_agents, analysis.settings)
+    first_signing = next(s for s in fa.signings if s.phase == "expansion")
+    assert first_signing.roster_id == result.selections[0].expansion_roster_id

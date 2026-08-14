@@ -23,7 +23,7 @@ from .config import (
 )
 from .draft import DraftResult, DraftSelection, simulate_expansion_draft
 from .fantasycalc import FantasyCalcClient, ValueEntry
-from .freeagency import FreeAgencyResult, run_free_agency
+from .freeagency import FreeAgencyResult, build_free_agent_rosters, run_free_agency
 from .league import parse_league_settings, parse_rosters, reconstruct_pick_ownership
 from .models import (
     Asset,
@@ -55,6 +55,7 @@ from .scenarios import (
     ExposureScenario,
     ExposureStrategy,
     NominateCountStrategy,
+    NominatePerPositionStrategy,
     NominateValueStrategy,
     PickDonationTopUp,
     ProtectStrategy,
@@ -93,6 +94,7 @@ __all__ = [
     "LeagueStore",
     "Lineup",
     "NominateCountStrategy",
+    "NominatePerPositionStrategy",
     "NominateValueStrategy",
     "PickDonationTopUp",
     "ProtectStrategy",
@@ -110,6 +112,7 @@ __all__ = [
     "ValueBook",
     "ValueEntry",
     "build_exposure_plan",
+    "build_free_agent_rosters",
     "build_value_book",
     "compute_baselines",
     "free_agent_pool",

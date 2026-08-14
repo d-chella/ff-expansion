@@ -2,36 +2,108 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 
 import pandas as pd
 
-from .baselines import Baselines
+from .baselines import BASELINE_POSITIONS, Baselines
 from .draft import DraftResult
 from .freeagency import FreeAgencyResult
+from .models import total_value
 from .pipeline import ScenarioOutcome
 from .scenarios import ExposurePlan
 from .teams import TeamValuation
 
 __all__ = [
+    "BENCH_TIERS",
+    "ExpansionGap",
     "baseline_frame",
     "before_after_frame",
     "compare_scenarios",
+    "development_frame",
     "draft_frame",
+    "expansion_gap",
+    "expansion_gap_frame",
     "exposed_players_frame",
     "exposure_frame",
     "free_agency_frame",
+    "free_agent_bench_frame",
+    "free_agent_bench_tier_frame",
+    "free_agent_roster_frame",
+    "free_agent_value_frame",
     "grid_frame",
     "grid_matrix",
     "losses_frame",
+    "positional_baseline_frame",
+    "positional_starter_comparison",
+    "positional_starter_frame",
     "roster_frame",
     "scenario_summary",
     "team_value_frame",
 ]
 
 
+def positional_starter_frame(
+    valuations: Sequence[TeamValuation],
+    *,
+    positions: Sequence[str] = BASELINE_POSITIONS,
+    phase: str = "before",
+    expansion_roster_ids: Collection[int] | None = None,
+) -> pd.DataFrame:
+    """One row per team and position: how many starters, and their mean value.
+
+    Only players actually occupying a starting slot count, so a team carrying
+    four quarterbacks but starting two is measured on the two. A position a
+    team starts nobody at gets a row with ``n_starters == 0`` and a mean of
+    zero, so every team has the same shape and the charts line up.
+    """
+    expansion = set(expansion_roster_ids or ())
+    rows = []
+    for team in valuations:
+        for position in positions:
+            values = [a.value for a in team.starters if a.position == position]
+            rows.append(
+                {
+                    "roster_id": team.roster_id,
+                    "team_name": team.team_name,
+                    "position": position,
+                    "phase": phase,
+                    "n_starters": len(values),
+                    "avg_value": sum(values) / len(values) if values else 0.0,
+                    "total_value": sum(values),
+                    "is_expansion": team.roster_id in expansion,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def positional_starter_comparison(
+    outcome: ScenarioOutcome, *, positions: Sequence[str] = BASELINE_POSITIONS
+) -> pd.DataFrame:
+    """:func:`positional_starter_frame` before and after the draft, stacked.
+
+    Expansion teams appear only in the ``"after"`` rows — they had no starters
+    to average beforehand.
+    """
+    expansion_ids = {v.roster_id for v in outcome.after_expansion}
+    return pd.concat(
+        [
+            positional_starter_frame(outcome.before, positions=positions),
+            positional_starter_frame(
+                outcome.after,
+                positions=positions,
+                phase="after",
+                expansion_roster_ids=expansion_ids,
+            ),
+        ],
+        ignore_index=True,
+    )
+
+
 def team_value_frame(valuations: Sequence[TeamValuation]) -> pd.DataFrame:
-    """One row per team: total, roster, starter, bench, taxi and pick value."""
+    """One row per team: total (normalized roster), starter, bench, taxi,
+    pick and full value."""
     df = pd.DataFrame([v.as_row() for v in valuations])
     return df.sort_values("total_value", ascending=False).reset_index(drop=True)
 
@@ -90,6 +162,76 @@ def baseline_frame(baselines: Baselines) -> pd.DataFrame:
             },
         ]
     )
+
+
+def development_frame(outcome: ScenarioOutcome) -> pd.DataFrame:
+    """What each expansion team drafted into the development slot, and its effect.
+
+    One row per asset, with the receiving team's totals repeated alongside so
+    the value held outside the active roster can be read against the roster
+    itself. Empty when the rule in play has no development slot.
+    """
+    by_id = {v.roster_id: v for v in outcome.after_expansion}
+    columns = [
+        "roster_id",
+        "team_name",
+        "asset",
+        "position",
+        "value",
+        "extra_value",
+        "starter_plus_extra",
+        "total_plus_extra",
+    ]
+    rows = []
+    for roster_id, assets in outcome.draft.development.items():
+        team = by_id.get(roster_id)
+        for asset in assets:
+            rows.append(
+                {
+                    "roster_id": roster_id,
+                    "team_name": team.team_name if team else "",
+                    "asset": asset.name,
+                    "position": asset.position,
+                    "value": asset.value,
+                    "extra_value": team.extra_value if team else 0.0,
+                    "starter_plus_extra": (
+                        team.starter_plus_extra_value if team else 0.0
+                    ),
+                    "total_plus_extra": team.total_plus_extra_value if team else 0.0,
+                }
+            )
+    df = pd.DataFrame(rows, columns=columns)
+    if df.empty:
+        return df
+    return df.sort_values(["team_name", "value"], ascending=[True, False]).reset_index(
+        drop=True
+    )
+
+
+def positional_baseline_frame(baselines: Baselines) -> pd.DataFrame:
+    """The weakest per-team starter average at each position, and their total.
+
+    ``weakest_team`` is whose average set each position's floor — they need not
+    be the same team, and usually aren't. The last row is
+    :attr:`~ff_expansion.baselines.Baselines.positional_baseline`, what a set of
+    one starter at every position is priced at.
+    """
+    rows = [
+        {
+            "position": position,
+            "weakest_team": baselines.positional_starter_teams.get(position, ""),
+            "avg_starter_value": value,
+        }
+        for position, value in baselines.positional_starter_averages.items()
+    ]
+    rows.append(
+        {
+            "position": "total",
+            "weakest_team": "",
+            "avg_starter_value": baselines.positional_baseline,
+        }
+    )
+    return pd.DataFrame(rows)
 
 
 def exposure_frame(plan: ExposurePlan) -> pd.DataFrame:
@@ -155,15 +297,189 @@ def free_agency_frame(result: FreeAgencyResult) -> pd.DataFrame:
     return pd.DataFrame([s.as_row() for s in result.signings])
 
 
+def free_agent_value_frame(outcome: ScenarioOutcome) -> pd.DataFrame:
+    """One row per team that signed a free agent, ranked by value added.
+
+    Answers "how much value could the expansion teams add from the free-agent
+    pool?" alongside what the existing teams clawed back replacing their
+    losses. Built on top of :meth:`FreeAgencyResult.value_added`, so the
+    totals here are always exactly what that method reports.
+    """
+    columns = ["roster_id", "team_name", "phase", "n_signed", "value_added"]
+    signings = outcome.free_agency.signings
+    if not signings:
+        return pd.DataFrame(columns=columns)
+
+    value_added = outcome.free_agency.value_added()
+    team_name: dict[int, str] = {}
+    phase: dict[int, str] = {}
+    n_signed: dict[int, int] = {}
+    for s in signings:
+        team_name[s.roster_id] = s.team_name
+        phase[s.roster_id] = s.phase
+        n_signed[s.roster_id] = n_signed.get(s.roster_id, 0) + 1
+
+    rows = [
+        {
+            "roster_id": roster_id,
+            "team_name": team_name[roster_id],
+            "phase": phase[roster_id],
+            "n_signed": n_signed[roster_id],
+            "value_added": added,
+        }
+        for roster_id, added in value_added.items()
+    ]
+    df = pd.DataFrame(rows, columns=columns)
+    return df.sort_values("value_added", ascending=False).reset_index(drop=True)
+
+
+#: How a 10-player bench (already sorted best-to-worst) splits into three
+#: 4-player tiers for :func:`free_agent_bench_tier_frame`. 10 doesn't divide
+#: evenly into three quartets, so the tiers overlap by one player at each
+#: boundary rather than leaving a player out of every tier: top is ranks 1-4,
+#: middle is ranks 4-7 (centered on the bench, sharing its edges with top and
+#: bottom), bottom is ranks 7-10. Ranks are 1-indexed; the slices below are the
+#: 0-indexed equivalent.
+BENCH_TIERS: dict[str, slice] = {
+    "top_4": slice(0, 4),
+    "middle_4": slice(3, 7),
+    "bottom_4": slice(6, 10),
+}
+
+
+def free_agent_roster_frame(
+    free_agent_valuations: Sequence[TeamValuation],
+    existing_valuations: Sequence[TeamValuation],
+) -> pd.DataFrame:
+    """Scenario 1: full 19-player rosters built entirely from free agency.
+
+    One row per team, both groups, tagged by ``source`` so the frame can be
+    sorted or plotted without re-deriving which rows are which. Built on
+    :meth:`TeamValuation.as_row`, so starter/bench/total values are computed
+    exactly the way they are everywhere else in this library.
+    """
+    rows = []
+    for source, valuations in (
+        ("existing", existing_valuations),
+        ("free_agency", free_agent_valuations),
+    ):
+        for v in valuations:
+            row = v.as_row()
+            row["source"] = source
+            rows.append(row)
+    df = pd.DataFrame(rows)
+    return df.sort_values("total_value", ascending=False).reset_index(drop=True)
+
+
+def free_agent_bench_frame(
+    fa_result: FreeAgencyResult,
+    existing_valuations: Sequence[TeamValuation],
+) -> pd.DataFrame:
+    """Scenario 2: a whole bench (all ``bench_slots`` players) built from free
+    agency alone, compared against each existing team's real bench.
+
+    ``fa_result.expansion_rosters`` is expected to hold nothing but the signed
+    free agents (see :func:`~ff_expansion.freeagency.build_free_agent_rosters`
+    with ``target=settings.bench_slots``) — there is no starting lineup here to
+    optimize around, so ``bench_value`` is simply the sum of what was signed,
+    not run through :func:`~ff_expansion.teams.optimal_lineup`. The existing
+    side uses each team's real (lineup-optimized) bench for a fair comparison.
+    """
+    rows = []
+    for team in fa_result.expansion_rosters:
+        players = team.players
+        rows.append(
+            {
+                "roster_id": team.roster_id,
+                "team_name": team.team_name,
+                "source": "free_agency",
+                "n_players": len(players),
+                "bench_value": total_value(players),
+            }
+        )
+    for v in existing_valuations:
+        rows.append(
+            {
+                "roster_id": v.roster_id,
+                "team_name": v.team_name,
+                "source": "existing",
+                "n_players": len(v.bench),
+                "bench_value": v.bench_value,
+            }
+        )
+    df = pd.DataFrame(rows)
+    return df.sort_values("bench_value", ascending=False).reset_index(drop=True)
+
+
+def free_agent_bench_tier_frame(
+    fa_result: FreeAgencyResult,
+    existing_valuations: Sequence[TeamValuation],
+) -> pd.DataFrame:
+    """Scenario 3: 4 free-agent bench players vs each existing bench's
+    top/middle/bottom 4 (see :data:`BENCH_TIERS` for the tier definition).
+
+    ``fa_result.expansion_rosters`` is expected to hold exactly the 4 signed
+    free agents (``target=4``) — one row per team, tagged ``tier ==
+    "free_agent_4"`` so it reads as its own group rather than being folded
+    into any one existing tier. Each existing team contributes three rows, one
+    per tier, sliced from :attr:`TeamValuation.bench` (already sorted
+    best-to-worst).
+    """
+    rows = []
+    for team in fa_result.expansion_rosters:
+        players = team.players
+        rows.append(
+            {
+                "roster_id": team.roster_id,
+                "team_name": team.team_name,
+                "source": "free_agency",
+                "tier": "free_agent_4",
+                "n_players": len(players),
+                "value": total_value(players),
+            }
+        )
+    for v in existing_valuations:
+        bench = v.bench
+        for tier, sl in BENCH_TIERS.items():
+            players = bench[sl]
+            rows.append(
+                {
+                    "roster_id": v.roster_id,
+                    "team_name": v.team_name,
+                    "source": "existing",
+                    "tier": tier,
+                    "n_players": len(players),
+                    "value": total_value(players),
+                }
+            )
+    df = pd.DataFrame(rows)
+    return df.sort_values(["tier", "value"], ascending=[True, False]).reset_index(
+        drop=True
+    )
+
+
 def losses_frame(outcome: ScenarioOutcome) -> pd.DataFrame:
-    """Players and value each existing team gave up."""
+    """Players and value each existing team gave up.
+
+    ``n_players_lost`` counts the players taken in the **lineup draft** only.
+    The development slot is excluded from it because a team nominating a
+    prospect there and a team nominating a pick would otherwise appear to lose
+    different numbers of players, when the rule asked exactly the same of both.
+    Those assets are counted in ``n_development_lost``, and everything is in
+    ``n_lost`` and ``value_lost``.
+    """
     losses = outcome.losses()
+    development_ids = {
+        a.asset_id for assets in outcome.draft.development.values() for a in assets
+    }
     before = {v.roster_id: v for v in outcome.before}
     rows = []
     for team in outcome.before:
         assets = losses.get(team.roster_id, [])
-        players = [a for a in assets if a.is_player]
-        picks = [a for a in assets if a.is_pick]
+        development = [a for a in assets if a.asset_id in development_ids]
+        drafted = [a for a in assets if a.asset_id not in development_ids]
+        players = [a for a in drafted if a.is_player]
+        picks = [a for a in drafted if a.is_pick]
         lost_value = float(sum(a.value for a in assets))
         rows.append(
             {
@@ -171,6 +487,7 @@ def losses_frame(outcome: ScenarioOutcome) -> pd.DataFrame:
                 "team_name": team.team_name,
                 "n_lost": len(assets),
                 "n_players_lost": len(players),
+                "n_development_lost": len(development),
                 "n_picks_lost": len(picks),
                 "value_lost": lost_value,
                 "pct_of_total": (
@@ -230,6 +547,251 @@ def before_after_frame(outcome: ScenarioOutcome) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+@dataclass(frozen=True, slots=True)
+class ExpansionGap:
+    """How far the expansion teams sit behind the weakest existing team.
+
+    Benchmarks are the *lowest* post-draft values among the existing teams
+    (``outcome.after_existing``) — the floor an original manager was left at,
+    not a pre-expansion baseline. Every expansion team is measured against them
+    and floored at zero, so a team already at or above a benchmark contributes
+    nothing.
+
+    Three benchmarks, because they answer different questions and are not
+    interchangeable:
+
+    - :attr:`total_gap` measures ``total_value`` against the weakest existing
+      team's ``total_value``. This is the honest "how much worse off are the
+      new teams" number, and a bench surplus *does* offset a starter deficit
+      inside it.
+    - :attr:`total_starter_gap` and :attr:`total_bench_gap` measure each half of
+      the roster against the weakest starters and the weakest bench, which can
+      belong to two different teams. They are diagnostics: they say *where* a
+      team is short.
+    - :attr:`component_gap` is their sum — what it would cost to lift both
+      halves over their own floors independently. It is always at least
+      :attr:`total_gap` and usually more, because it refuses to let a bench
+      surplus pay for a starter deficit. It is also measured against a
+      composite that may match no real team, so it is the strictest reading
+      rather than the natural one.
+    """
+
+    benchmark_starter: float
+    benchmark_starter_team: str
+    benchmark_bench: float
+    benchmark_bench_team: str
+    benchmark_total: float
+    benchmark_total_team: str
+    by_team: pd.DataFrame
+    total_starter_gap: float
+    total_bench_gap: float
+    total_gap: float
+    n_existing_teams: int
+
+    @property
+    def component_gap(self) -> float:
+        """Starter and bench shortfalls added up, each floored separately.
+
+        The stricter ask: no half of the roster may sit below its own floor,
+        and a surplus on one side cannot pay for a deficit on the other.
+        """
+        return self.total_starter_gap + self.total_bench_gap
+
+    @property
+    def per_existing_team(self) -> float:
+        """Extra donation asked of each existing team to close :attr:`total_gap`."""
+        return self.total_gap / self.n_existing_teams if self.n_existing_teams else 0.0
+
+    @property
+    def per_existing_team_starter(self) -> float:
+        """The starter half of :attr:`per_existing_team`.
+
+        Split out so a commissioner can see which half of the roster the
+        shortfall is actually in, rather than just the combined ask.
+        """
+        return (
+            self.total_starter_gap / self.n_existing_teams
+            if self.n_existing_teams
+            else 0.0
+        )
+
+    @property
+    def per_existing_team_bench(self) -> float:
+        """The bench half of :attr:`per_existing_team`."""
+        return (
+            self.total_bench_gap / self.n_existing_teams
+            if self.n_existing_teams
+            else 0.0
+        )
+
+    def donations_frame(self) -> pd.DataFrame:
+        """The defensible sizes of the extra donation, side by side.
+
+        A commissioner has to pick what the league is making the new teams
+        whole *on*, and the answers differ:
+
+        - **starters only** — close the starting-lineup shortfall and leave the
+          benches alone, on the reasoning that the new teams fill their benches
+          out of free agency anyway;
+        - **total value** — close the shortfall in whole-roster value against
+          the weakest existing team. A bench built better than the weakest real
+          bench counts toward this, so it is usually the smaller ask;
+        - **starters + bench, floored separately** — the strict reading, where
+          neither half of the roster may sit below its own floor and a bench
+          surplus buys nothing.
+
+        One row each, with the total and what it costs every existing team.
+        """
+        rows = [
+            {
+                "basis": "starters only",
+                "total_gap": self.total_starter_gap,
+                "per_existing_team": self.per_existing_team_starter,
+            },
+            {
+                "basis": "total value",
+                "total_gap": self.total_gap,
+                "per_existing_team": self.per_existing_team,
+            },
+            {
+                "basis": "starters + bench, floored separately",
+                "total_gap": self.component_gap,
+                "per_existing_team": (
+                    self.component_gap / self.n_existing_teams
+                    if self.n_existing_teams
+                    else 0.0
+                ),
+            },
+        ]
+        return pd.DataFrame(rows, columns=["basis", "total_gap", "per_existing_team"])
+
+    def describe(self) -> str:
+        """Plain-English summary a commissioner could paste into a league chat."""
+        team_word = "team" if self.n_existing_teams == 1 else "teams"
+        if self.total_gap <= 0 and self.component_gap <= 0:
+            return (
+                "No gap — expansion teams already match or exceed the weakest "
+                f"existing team on every measure (total {self.benchmark_total:,.0f} "
+                f"from {self.benchmark_total_team}, starters "
+                f"{self.benchmark_starter:,.0f} from {self.benchmark_starter_team}, "
+                f"bench {self.benchmark_bench:,.0f} from {self.benchmark_bench_team})."
+            )
+        if self.total_gap <= 0:
+            return (
+                "Expansion teams already match the weakest existing team on total "
+                f"value ({self.benchmark_total_team}, {self.benchmark_total:,.0f}) — "
+                "their benches make up for their starters. Levelling the starting "
+                f"lineups alone would still cost {self.total_starter_gap:,.0f}, or "
+                f"{self.per_existing_team_starter:,.0f} from each of the "
+                f"{self.n_existing_teams} existing {team_word}."
+            )
+        head = (
+            "Expansion teams trail the weakest existing team "
+            f"({self.benchmark_total_team}, {self.benchmark_total:,.0f}) by "
+            f"{self.total_gap:,.0f} in total value. Measured half by half they are "
+            f"{self.total_starter_gap:,.0f} short on starters and "
+            f"{self.total_bench_gap:,.0f} short on bench."
+        )
+        ask = (
+            f"Across {self.n_existing_teams} existing {team_word}, closing the total "
+            f"gap costs {self.per_existing_team:,.0f} each in picks or development "
+            f"players; levelling the starting lineups alone costs "
+            f"{self.per_existing_team_starter:,.0f} each."
+        )
+        return f"{head} {ask}"
+
+
+def expansion_gap(outcome: ScenarioOutcome) -> ExpansionGap:
+    """How much more value the expansion teams need to match the weakest team.
+
+    Benchmarks are the existing teams' own post-draft minima
+    (``outcome.after_existing``), so they reflect what the league actually
+    looks like after the draft and free agency rather than a pre-expansion
+    baseline. Three are taken — lowest total value, lowest starters, lowest
+    bench — and they can belong to three different teams.
+
+    ``total_gap`` is measured on ``total_value`` against the weakest existing
+    *team*, not by adding the starter and bench shortfalls together: those are
+    measured against two possibly-different teams, and summing them charges the
+    league for a bench deficit while ignoring a bench surplus. See
+    :attr:`ExpansionGap.component_gap` for that stricter reading.
+
+    Every gap is floored at zero: a team that landed at or above a benchmark
+    isn't owed anything back on it.
+    """
+    existing = outcome.after_existing
+    n_existing_teams = len(existing)
+
+    if existing:
+        weakest_starter = min(existing, key=lambda v: v.starter_value)
+        weakest_bench = min(existing, key=lambda v: v.bench_value)
+        weakest_total = min(existing, key=lambda v: v.total_value)
+        benchmark_starter = weakest_starter.starter_value
+        benchmark_starter_team = weakest_starter.team_name
+        benchmark_bench = weakest_bench.bench_value
+        benchmark_bench_team = weakest_bench.team_name
+        benchmark_total = weakest_total.total_value
+        benchmark_total_team = weakest_total.team_name
+    else:
+        benchmark_starter = benchmark_bench = benchmark_total = 0.0
+        benchmark_starter_team = benchmark_bench_team = benchmark_total_team = ""
+
+    columns = [
+        "team_name",
+        "starter_value",
+        "bench_value",
+        "total_value",
+        "starter_gap",
+        "bench_gap",
+        "total_gap",
+        "component_gap",
+    ]
+    rows = []
+    for team in outcome.after_expansion:
+        starter_gap = max(0.0, benchmark_starter - team.starter_value)
+        bench_gap = max(0.0, benchmark_bench - team.bench_value)
+        rows.append(
+            {
+                "team_name": team.team_name,
+                "starter_value": team.starter_value,
+                "bench_value": team.bench_value,
+                "total_value": team.total_value,
+                "starter_gap": starter_gap,
+                "bench_gap": bench_gap,
+                "total_gap": max(0.0, benchmark_total - team.total_value),
+                "component_gap": starter_gap + bench_gap,
+            }
+        )
+    by_team = (
+        pd.DataFrame(rows, columns=columns)
+        .sort_values("total_gap", ascending=False)
+        .reset_index(drop=True)
+    )
+    # Summed straight from the (already-floored) per-team rows, so each total
+    # ties out to its by_team column by construction.
+    total_starter_gap = float(by_team["starter_gap"].sum())
+    total_bench_gap = float(by_team["bench_gap"].sum())
+
+    return ExpansionGap(
+        benchmark_starter=benchmark_starter,
+        benchmark_starter_team=benchmark_starter_team,
+        benchmark_bench=benchmark_bench,
+        benchmark_bench_team=benchmark_bench_team,
+        benchmark_total=benchmark_total,
+        benchmark_total_team=benchmark_total_team,
+        by_team=by_team,
+        total_starter_gap=total_starter_gap,
+        total_bench_gap=total_bench_gap,
+        total_gap=float(by_team["total_gap"].sum()),
+        n_existing_teams=n_existing_teams,
+    )
+
+
+def expansion_gap_frame(outcome: ScenarioOutcome) -> pd.DataFrame:
+    """``ExpansionGap.by_team``, for symmetry with the other ``*_frame`` helpers."""
+    return expansion_gap(outcome).by_team
+
+
 def scenario_summary(outcome: ScenarioOutcome) -> dict[str, object]:
     """One-line health check for a scenario."""
     expansion = outcome.after_expansion
@@ -260,6 +822,8 @@ def scenario_summary(outcome: ScenarioOutcome) -> dict[str, object]:
         if not losses.empty
         else 0.0,
         "loss_spread": float(losses["value_lost"].std()) if not losses.empty else 0.0,
+        "expansion_fa_value": outcome.free_agency.value_added_by_phase()["expansion"],
+        "expansion_gap": expansion_gap(outcome).total_gap,
     }
 
 

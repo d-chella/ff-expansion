@@ -96,6 +96,8 @@ class ValueBook:
             or (info.nfl_team if info else None),
             age=(entry.age if entry else None) or (info.age if info else None),
             roster_id=roster_id,
+            years_experience=entry.years_experience if entry else None,
+            draft_year=entry.draft_year if entry else None,
         )
 
     # ---------------------------------------------------------------- picks
