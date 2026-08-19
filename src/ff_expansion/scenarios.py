@@ -8,8 +8,9 @@ and reporting work across all of them.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Protocol
 
 from .baselines import Baselines
@@ -25,6 +26,7 @@ from .teams import TeamValuation
 
 __all__ = [
     "DEFAULT_NOMINATION_CEILING",
+    "DEFAULT_POSITION_PROTECTION",
     "STANDARD_EXPOSURES",
     "STANDARD_SCENARIOS",
     "ExposurePlan",
@@ -34,6 +36,7 @@ __all__ = [
     "NominatePerPositionStrategy",
     "NominateValueStrategy",
     "PickDonationTopUp",
+    "ProtectPositionsStrategy",
     "ProtectStrategy",
     "ScenarioContext",
     "TeamExposure",
@@ -48,6 +51,16 @@ __all__ = [
 #: ceiling makes that explicit rather than relying on the value floors to be
 #: small enough that it never comes up.
 DEFAULT_NOMINATION_CEILING: float = 5000.0
+
+
+#: How many players a team protects at each position under
+#: :class:`ProtectPositionsStrategy`: two quarterbacks, two running backs, two
+#: wide receivers and one tight end. Sized to a Superflex starting lineup — a
+#: team keeps enough at each position to still field one — while leaving
+#: everything else on the table.
+DEFAULT_POSITION_PROTECTION: Mapping[str, int] = MappingProxyType(
+    {"QB": 2, "RB": 2, "WR": 2, "TE": 1}
+)
 
 
 def _under_ceiling(
@@ -379,6 +392,63 @@ class ProtectStrategy:
             else "protected starting lineup"
         )
         return _exposure(team, protected=protected, exposed=exposed, note=note)
+
+
+# ---------------------------------------------------------------------------
+# Strategy 1b: protect a fixed number of players at each position.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class ProtectPositionsStrategy:
+    """Each team protects its best ``n`` players at each position.
+
+    A positional variant of :class:`ProtectStrategy`: instead of protecting a
+    starting lineup or a top-``n`` list by value, every team keeps its two best
+    quarterbacks, two best running backs, two best receivers and best tight end
+    (:data:`DEFAULT_POSITION_PROTECTION`). Everything else on the normalized
+    roster is exposed.
+
+    The difference matters. Protecting by value lets a team keep its nine most
+    expensive players wherever they happen to play, so a team stacked at one
+    position shields all of it and exposes a position it is thin at. Protecting
+    by position asks the same of everyone and guarantees the pool has bodies at
+    every position, which is what a draft that has to produce whole starting
+    lineups needs.
+
+    Players at a position not listed in ``protect_counts`` are all exposed.
+    Taxi players are excluded unless ``expose_taxi`` is set: they sit outside
+    the active roster, and a rule aimed at the players a team actually starts
+    should not quietly reach into its prospect stash.
+    """
+
+    protect_counts: Mapping[str, int] = DEFAULT_POSITION_PROTECTION
+    expose_taxi: bool = False
+    name: str = "protect-by-position"
+
+    def build(self, team: TeamValuation, ctx: ScenarioContext) -> TeamExposure:
+        roster = sorted(team.normalized_players, key=lambda a: (-a.value, a.name))
+        protected = [
+            asset
+            for position, count in self.protect_counts.items()
+            for asset in [a for a in roster if a.position == position][:count]
+        ]
+        protected.sort(key=lambda a: (-a.value, a.name))
+
+        protected_ids = {a.asset_id for a in protected}
+        exposed = [a for a in roster if a.asset_id not in protected_ids]
+        if self.expose_taxi:
+            exposed.extend(team.taxi)
+        exposed = [a for a in exposed if not a.is_replacement]
+        exposed.sort(key=lambda a: (-a.value, a.name))
+
+        quota = ", ".join(f"{n} {p}" for p, n in self.protect_counts.items())
+        return _exposure(
+            team,
+            protected=protected,
+            exposed=exposed,
+            note=f"protected {quota}",
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -174,7 +174,10 @@ class DraftOrder:
       predictable instead of flipping every round.
 
     ``partial-snake`` is the default: it is the fairest of the three over an odd
-    number of picks, and every scenario in this project uses it.
+    number of picks, and the single-pass scenarios all use it. The staged draft
+    uses ``snake`` instead, where the turn at the end of every round is what
+    hands the opening pick back and forth — with two expansion teams that puts
+    the other one first every ``2 x rounds`` picks.
 
     ``seed`` only matters when ``randomize_first_round`` is set.
     """

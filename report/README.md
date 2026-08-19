@@ -13,6 +13,7 @@ report/
   04_nominate_starter_baseline/  exposure rule 4
   05_nominate_per_position/  exposure rule 5
   06_free_agency/            the base case
+  07_staged_protection/      the staged protect-and-draft format
 ```
 
 ## What each figure is
@@ -33,6 +34,14 @@ Common to every scenario notebook (01–05):
 `00_load_league/` carries `team_values.png`, `baselines.png` and
 `positional.png` for the pre-expansion league. `06_free_agency/` carries
 `team_values.png`, `fa_bench.png` and `bench_tiers.png`.
+
+`07_staged_protection/` compares five staged formats rather than one rule, so
+it carries `baselines` and `expansion_vs_existing` for the headline format,
+`scenario_comparison` across all five, and `losses_1..5` and
+`starter_bench_1..5` — one pair per format, numbered as in the notebook. Every
+one is written twice, `.png` and `.svg`: the PNG for anything that wants a
+plain image, the SVG for anything that will be scaled or printed. Both come
+from the same figure, so they never disagree.
 
 ## Regenerating
 

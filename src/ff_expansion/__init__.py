@@ -46,9 +46,11 @@ from .pipeline import (
     load_league,
     run_equal_count_scenarios,
     run_scenario_grid,
+    run_staged_formats,
     sweep_roster_targets,
 )
 from .scenarios import (
+    DEFAULT_POSITION_PROTECTION,
     STANDARD_EXPOSURES,
     STANDARD_SCENARIOS,
     ExposurePlan,
@@ -58,6 +60,7 @@ from .scenarios import (
     NominatePerPositionStrategy,
     NominateValueStrategy,
     PickDonationTopUp,
+    ProtectPositionsStrategy,
     ProtectStrategy,
     ScenarioContext,
     TeamExposure,
@@ -65,12 +68,21 @@ from .scenarios import (
     build_exposure_plan,
 )
 from .sleeper import SleeperClient
+from .staged import (
+    DraftRound,
+    ProtectionEvent,
+    ProtectRound,
+    StagedDraftResult,
+    StagedFormat,
+    simulate_staged_draft,
+)
 from .store import LeagueStore, StoreError
 from .teams import Lineup, TeamValuation, optimal_lineup, value_team, value_teams
 from .valuation import ValueBook, build_value_book, free_agent_pool, normalize_roster
 
 __all__ = [
     "DEFAULT_DISCOUNT_PCT",
+    "DEFAULT_POSITION_PROTECTION",
     "STANDARD_EXPOSURES",
     "STANDARD_SCENARIOS",
     "Asset",
@@ -81,6 +93,7 @@ __all__ = [
     "DraftOrder",
     "DraftPickId",
     "DraftResult",
+    "DraftRound",
     "DraftSelection",
     "ExpansionAnalysis",
     "ExpansionConfig",
@@ -97,12 +110,17 @@ __all__ = [
     "NominatePerPositionStrategy",
     "NominateValueStrategy",
     "PickDonationTopUp",
+    "ProtectPositionsStrategy",
+    "ProtectRound",
     "ProtectStrategy",
+    "ProtectionEvent",
     "RosterTarget",
     "ScenarioContext",
     "ScenarioOutcome",
     "Selection",
     "SleeperClient",
+    "StagedDraftResult",
+    "StagedFormat",
     "StoreError",
     "TeamExposure",
     "TeamRoster",
@@ -125,10 +143,12 @@ __all__ = [
     "run_equal_count_scenarios",
     "run_free_agency",
     "run_scenario_grid",
+    "run_staged_formats",
     "select_exact_count",
     "select_to_target",
     "select_two_pools",
     "simulate_expansion_draft",
+    "simulate_staged_draft",
     "sweep_roster_targets",
     "value_team",
     "value_teams",

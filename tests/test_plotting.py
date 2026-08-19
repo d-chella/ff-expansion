@@ -492,3 +492,55 @@ def test_plot_value_with_extras_counts_extras_for_expansion_teams_only(outcome):
     assert with_extras, "fixture should have existing teams holding taxi/picks"
     for team in with_extras:
         assert f"{team.total_plus_extra_value:,.0f}" not in labelled
+
+
+def test_plot_losses_can_drop_the_percentage_labels(outcome):
+    with_pct = plotting.plot_losses(outcome)
+    assert any("%" in t for t in _texts(with_pct[1]))
+
+    without = plotting.plot_losses(outcome, show_pct=False)
+    assert not any("%" in t for t in _texts(without[1]))
+    # The values themselves stay put; only the second line goes.
+    assert len([t for t in without[1].texts if t.get_text()]) == len(
+        [t for t in with_pct[1].texts if t.get_text()]
+    )
+
+
+def test_plot_scenario_comparison_keeps_one_order_across_panels(analysis):
+    outcomes = analysis.run_all(
+        {
+            "protect": ProtectStrategy(protect_starters=True),
+            "protect top 4": ProtectStrategy(protect_count=4),
+        },
+        roster_target=RosterTarget.of(5),
+    )
+    axes = plotting.plot_scenario_comparison(outcomes)
+    per_panel = [[t.get_text() for t in ax.get_xticklabels()] for ax in axes]
+    assert per_panel[0] == list(outcomes)
+    assert all(panel == per_panel[0] for panel in per_panel)
+
+    # The mapping order drives the axis, not the values: reverse the input and
+    # the bars reverse with it, whatever each metric happens to rank.
+    flipped = plotting.plot_scenario_comparison(dict(reversed(list(outcomes.items()))))
+    assert [t.get_text() for t in flipped[0].get_xticklabels()] == per_panel[0][::-1]
+
+
+def test_plot_value_lost_labels_match_show_pct(outcome):
+    with_pct = _texts(plotting.plot_value_lost(outcome))
+    assert any("%" in text for text in with_pct)
+    assert any("share of team total" in text for text in with_pct)
+
+    without = _texts(plotting.plot_value_lost(outcome, show_pct=False))
+    assert not any("%" in text for text in without)
+    # The subtitle describes the labels, so it has to follow them.
+    assert any(text == "Label shows value lost" for text in without)
+
+
+def test_plot_value_lost_headings_can_be_overridden(outcome):
+    texts = _texts(
+        plotting.plot_value_lost(
+            outcome, title="Value lost per team — #1\ndraft 3, protect 1", subtitle=""
+        )
+    )
+    assert "Value lost per team — #1\ndraft 3, protect 1" in texts
+    assert not any(text.startswith("Label shows") for text in texts)

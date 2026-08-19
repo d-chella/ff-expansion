@@ -29,6 +29,7 @@ notebook reads that saved snapshot and never touches the network:
 | `04_nominate_starter_baseline.ipynb` | equal number clearing the starter baseline |
 | `05_nominate_per_position.ipynb` | one per position clearing the starter baseline, capped |
 | `06_free_agency.ipynb` | the base case: what free agency alone can build |
+| `07_staged_protection.ipynb` | protect by position, then draft and protect in alternating rounds |
 
 **The base case.** The expansion draft fills a **starting lineup only**; the new
 teams build their benches out of the free-agent pool. Notebook 06 is the
@@ -239,6 +240,7 @@ The building blocks behind those rules:
 |---|---|
 | `ProtectStrategy(protect_starters=True)` | Protect the starting lineup, expose the rest |
 | `ProtectStrategy(protect_count=10)` | Protect the top N players |
+| `ProtectPositionsStrategy()` | Protect 2 QB / 2 RB / 2 WR / 1 TE, expose the rest |
 | `NominateCountStrategy(count_for=target)` | Equal number of players, no value floor |
 | `NominateValueStrategy()` | Cheapest set clearing a value floor, any size |
 | `NominateValueStrategy(count_for=target)` | Equal number of players clearing a value floor |
@@ -294,8 +296,11 @@ the players for. `DraftOrder(style=...)` picks the rotation:
 | `"linear"` | 1, 2, 1, 2, 1, 2, … |
 | `"partial-snake"` | 1, 2, 2, 1, 2, 1, 2, … |
 
-`"partial-snake"` (the notebooks' default) turns once and then alternates: team
-1 picks first, team 2 picks second and third, and it stays regular from there.
+`"partial-snake"` (the default in notebooks 01-06) turns once and then
+alternates: team 1 picks first, team 2 picks second and third, and it stays
+regular from there. `"snake"` turns at the end of every round, so with two teams
+the other one opens every second round — notebook 07 uses it to hand the first
+pick of each six-pick block to the opposite team.
 
 The new teams pick from more than one pool, and `sequence(..., pool=n)` rotates
 who opens each: the lineup draft (`LINEUP_POOL`), the development round
@@ -318,12 +323,62 @@ allocated by rookie picks, not waivers; counting them makes expansion look
 painless, especially in a shallow league where the class can be most of the top
 of the pool. Pass `rookies_in_free_agency=True` to `load_league` to include them.
 
+### Staged drafts
+
+`simulate_staged_draft` runs the other shape of expansion draft: the original
+teams protect an opening set, the new teams draft a few players, the original
+teams protect *again*, and so on. A `StagedFormat` is the whole rule, and reads
+the way it is discussed:
+
+```python
+from ff_expansion import ProtectPositionsStrategy, StagedFormat
+
+outcome = analysis.run_staged(
+    ProtectPositionsStrategy(),  # 2 QB / 2 RB / 2 WR / 1 TE
+    StagedFormat.parse("draft 3, protect 1, draft 6"),
+)
+```
+
+Each `draft N` round gives every expansion team `N` picks. Losses are kept level
+throughout: the moment a player is taken from an original team, that team is off
+the board until every other team has lost as many, so losses are dealt in cycles
+of one per roster. With six original teams that is a cycle every six picks — a
+three-pick round is one cycle, a six-pick round is two — and the count runs
+across the whole draft rather than resetting each round, so a protection round
+in between does not hand anybody a fresh turn. `DraftRound(N, max_losses_per_team=k)`
+can tighten it further, but at a round sized to whole cycles parity already
+produces the even share.
+
+Each `protect N` round lets every original team pull `N` more of its survivors
+off the table, which is worth more than protecting the same players up front:
+by then a manager knows who is actually being taken.
+
+The draft is sized by the format — nine picks against a nine-slot lineup means
+every pick has to be startable — so a pick is only allowed if it leaves *every*
+new team able to fill *every* slot from what will still be reachable, after the
+protection rounds still to come and after parity. Checking all the teams at once
+matters: two teams both waiting on the last tight end will otherwise both find
+it behind a roster that is out of turn.
+
+The result is an ordinary `DraftResult` wrapped in a `StagedDraftResult`, so
+every report and chart works unchanged and the protection log rides alongside
+on `outcome.staged`. `run_staged_formats(analysis, strategy, formats)` runs
+several formats against the same opening protection.
+
 ## Output
 
 `ff_expansion.reporting` returns pandas frames: `team_value_frame`,
 `roster_frame`, `baseline_frame`, `exposure_frame`, `exposed_players_frame`,
 `draft_frame`, `free_agency_frame`, `losses_frame`, `before_after_frame`,
 `compare_scenarios`, and `grid_frame` / `grid_matrix` for the scenario grid.
+
+Staged drafts add three more: `drafted_lineup_frame` (the starting lineup each
+new team built out of its own picks, slot by slot, with the pick each player
+went at), `protection_frame` (who was pulled off the table in each protection
+round) and `staged_comparison` (several formats side by side, including the
+per-team starter and total gaps). `signings_by_team_frame` is the free-agency
+counterpart of the first: one column per team, one row per round, for either
+the expansion teams filling out rosters or the existing teams replacing losses.
 
 `grid_frame` adds fairness measures on top of the per-scenario summary:
 `loss_range` (the gap between the hardest- and least-hit team) and
@@ -337,7 +392,13 @@ of the pool. Pass `rookies_in_free_agency=True` to `load_league` to include them
 the whole set. Pass `theme=DARK` for dark-surface colors, and
 `anonymize=True` to relabel teams `Current N` / `Expansion N`.
 
-All of them are vertical bar charts, ordered highest-first from the left.
+All of them are vertical bar charts, ordered highest-first from the left —
+except `plot_scenario_comparison`, whose facets share one categorical axis and
+so keep the order the outcomes were given in, and `plot_losses`, whose two
+panels share one order taken from value lost. `plot_losses(show_pct=False)`
+labels the value bars with the value alone, which is worth doing when several
+of the charts are read side by side.
+
 `plot_positional_starter_values` groups by position with one bar per team
 inside each group, and takes `phase="before"` / `phase="after"` to draw one
 side of a comparison frame at a time.
@@ -365,12 +426,14 @@ src/ff_expansion/
   nomination.py   subset-sum solver behind value-based nominations
   scenarios.py    exposure strategies
   draft.py        expansion draft simulation
+  staged.py       staged draft: protection rounds interleaved with draft rounds
   freeagency.py   post-draft free agency
   pipeline.py     load_league, ExpansionAnalysis, ScenarioOutcome, the grid runner
   store.py        save a league locally so several notebooks share one fetch
   reporting.py    pandas views
   plotting.py     matplotlib charts
-notebooks/        00 loads and saves; 01-05 one exposure rule each; 06 the base case
+notebooks/        00 loads and saves; 01-05 one exposure rule each; 06 the base
+                  case; 07 the staged protect-and-draft format
 report/           figures for the write-up, one subfolder per notebook
 data/league/      saved payloads (gitignored; regenerate with notebook 00)
 tests/            offline; no network calls

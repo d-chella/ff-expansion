@@ -6,7 +6,7 @@ import pytest
 
 from ff_expansion.config import RosterTarget
 from ff_expansion.draft import DraftResult
-from ff_expansion.freeagency import FreeAgencyResult
+from ff_expansion.freeagency import FreeAgencyResult, FreeAgentSigning
 from ff_expansion.models import Asset, AssetGroup, AssetKind
 from ff_expansion.pipeline import ScenarioOutcome
 from ff_expansion.reporting import (
@@ -14,6 +14,7 @@ from ff_expansion.reporting import (
     expansion_gap_frame,
     free_agent_value_frame,
     scenario_summary,
+    signings_by_team_frame,
     team_value_frame,
 )
 from ff_expansion.scenarios import ExposurePlan, ProtectStrategy
@@ -462,3 +463,73 @@ def test_development_assets_are_kept_out_of_the_players_lost_count(analysis):
         df["n_players_lost"] + df["n_picks_lost"] + df["n_development_lost"]
         == df["n_lost"]
     ).all()
+
+
+# --------------------------------------------------------------------------
+# signings_by_team_frame: the bench each expansion team signed, in signing order.
+# --------------------------------------------------------------------------
+
+
+def _signing(
+    order: int, roster_id: int, team: str, name: str, phase: str = "expansion"
+):
+    return FreeAgentSigning(
+        order=order,
+        roster_id=roster_id,
+        team_name=team,
+        asset=_asset(name, "WR", 100.0),
+        phase=phase,
+    )
+
+
+def _alternating_signings() -> FreeAgencyResult:
+    """Two teams alternating, team A first — the real signing pattern."""
+    return FreeAgencyResult(
+        signings=[
+            _signing(1, 9, "Expansion 1", "Alpha"),
+            _signing(2, 10, "Expansion 2", "Bravo"),
+            _signing(3, 10, "Expansion 2", "Charlie"),
+            _signing(4, 9, "Expansion 1", "Delta"),
+        ]
+    )
+
+
+def test_signings_by_team_frame_lists_each_team_in_its_own_round_order():
+    df = signings_by_team_frame(_alternating_signings())
+
+    assert list(df.columns) == ["Expansion 1", "Expansion 2"]
+    # Rows are per-team, not league-wide: row 2 is each team's second signing,
+    # even though those were picks 4 and 3 overall.
+    assert df["Expansion 1"].tolist() == ["Alpha", "Delta"]
+    assert df["Expansion 2"].tolist() == ["Bravo", "Charlie"]
+    assert df.index.name == "round"
+    assert list(df.index) == [1, 2]
+
+
+def test_signings_by_team_frame_pads_a_team_that_signed_fewer():
+    result = _alternating_signings()
+    result.signings.append(_signing(5, 9, "Expansion 1", "Echo"))
+
+    df = signings_by_team_frame(result)
+    assert df["Expansion 1"].tolist() == ["Alpha", "Delta", "Echo"]
+    assert df["Expansion 2"].tolist() == ["Bravo", "Charlie", "—"]
+
+
+def test_signings_by_team_frame_ignores_the_existing_teams_replacements():
+    result = _alternating_signings()
+    result.signings.append(_signing(5, 1, "Team A", "Foxtrot", phase="existing"))
+
+    df = signings_by_team_frame(result)
+    assert "Team A" not in df.columns
+    assert signings_by_team_frame(result, phase="existing")["Team A"].tolist() == [
+        "Foxtrot"
+    ]
+
+
+def test_signings_by_team_frame_cell_can_carry_more_than_the_name():
+    df = signings_by_team_frame(_alternating_signings(), cell="{name} ({position})")
+    assert df["Expansion 1"].tolist() == ["Alpha (WR)", "Delta (WR)"]
+
+
+def test_signings_by_team_frame_is_empty_without_signings():
+    assert signings_by_team_frame(FreeAgencyResult()).empty

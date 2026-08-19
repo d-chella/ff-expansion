@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -10,10 +11,10 @@ import pandas as pd
 from .baselines import BASELINE_POSITIONS, Baselines
 from .draft import DraftResult
 from .freeagency import FreeAgencyResult
-from .models import total_value
+from .models import Asset, total_value
 from .pipeline import ScenarioOutcome
 from .scenarios import ExposurePlan
-from .teams import TeamValuation
+from .teams import TeamValuation, optimal_lineup
 
 __all__ = [
     "BENCH_TIERS",
@@ -23,6 +24,7 @@ __all__ = [
     "compare_scenarios",
     "development_frame",
     "draft_frame",
+    "drafted_lineup_frame",
     "expansion_gap",
     "expansion_gap_frame",
     "exposed_players_frame",
@@ -38,8 +40,12 @@ __all__ = [
     "positional_baseline_frame",
     "positional_starter_comparison",
     "positional_starter_frame",
+    "protected_by_position_frame",
+    "protection_frame",
     "roster_frame",
     "scenario_summary",
+    "signings_by_team_frame",
+    "staged_comparison",
     "team_value_frame",
 ]
 
@@ -281,6 +287,185 @@ def draft_frame(result: DraftResult) -> pd.DataFrame:
     return pd.DataFrame([s.as_row() for s in result.selections])
 
 
+def _slot_labels(slots: Sequence[str]) -> list[str]:
+    """Starting-slot names, numbered where a league starts more than one.
+
+    ``QB, RB, RB, WR, WR, TE, FLEX, FLEX, SUPER_FLEX`` reads back as
+    ``QB, RB 1, RB 2, WR 1, WR 2, TE, FLEX 1, FLEX 2, SUPER_FLEX`` — unique row
+    labels, without inventing numbers for the slots a league only has one of.
+    """
+    totals = Counter(slots)
+    seen: Counter[str] = Counter()
+    labels = []
+    for slot in slots:
+        if totals[slot] == 1:
+            labels.append(slot)
+            continue
+        seen[slot] += 1
+        labels.append(f"{slot} {seen[slot]}")
+    return labels
+
+
+def drafted_lineup_frame(
+    outcome: ScenarioOutcome, *, cell: str = "{name} ({overall})"
+) -> pd.DataFrame:
+    """The starting lineup each expansion team built out of its own picks.
+
+    One row per starting slot, one column per expansion team, each cell the
+    player filling that slot and the overall pick they were taken at. Free
+    agents are deliberately excluded — this answers "what did the draft
+    produce", not "what does the roster look like in September".
+
+    Slots are filled by :func:`~ff_expansion.teams.optimal_lineup`, so a player
+    appears wherever they are worth the most, not wherever they were drafted
+    for. A slot nobody can fill shows an em dash.
+    """
+    settings = outcome.settings
+    picks_by_team: dict[int, list] = {}
+    for selection in outcome.draft.selections:
+        picks_by_team.setdefault(selection.expansion_roster_id, []).append(selection)
+
+    columns: dict[str, list[str]] = {}
+    for team in outcome.draft.expansion_rosters:
+        picks = picks_by_team.get(team.roster_id, [])
+        overall = {p.asset.asset_id: p.overall for p in picks}
+        lineup = optimal_lineup([p.asset for p in picks], settings)
+        columns[team.team_name] = [
+            cell.format(name=asset.name, overall=overall.get(asset.asset_id, 0))
+            if asset is not None
+            else "—"
+            for _, asset in lineup.slots
+        ]
+    index = pd.Index(_slot_labels(settings.starter_slots), name="slot")
+    return pd.DataFrame(columns, index=index)
+
+
+def protected_by_position_frame(
+    plan: ExposurePlan,
+    *,
+    positions: Sequence[str] = BASELINE_POSITIONS,
+    cell: str = "{name}",
+) -> pd.DataFrame:
+    """Who each team kept back, one column per team and one row per slot.
+
+    Built for the positional protection rules, where every team is asked for
+    the same shape — two quarterbacks, two running backs, two receivers, one
+    tight end — so the table reads across as well as down: each row is the same
+    slot on every roster, and a column is one team's whole protected list.
+
+    Rows are numbered where more than one player is protected at a position
+    (``QB 1``, ``QB 2``, ...), best first, so a row is a rank as well as a
+    slot. How many rows a position gets is taken from the plan rather than
+    assumed, and a team holding fewer players there than the deepest team gets
+    an em dash — that team simply did not have another to keep.
+
+    Players at a position outside ``positions`` are left out, so a rule that
+    protects by value rather than by position is better read through
+    :func:`exposure_frame`.
+    """
+    by_team: dict[str, dict[str, list[Asset]]] = {}
+    for exposure in plan.by_team.values():
+        held: dict[str, list[Asset]] = {}
+        for asset in sorted(exposure.protected, key=lambda a: (-a.value, a.name)):
+            if asset.position in positions:
+                held.setdefault(asset.position, []).append(asset)
+        by_team[exposure.team_name] = held
+
+    depth = {
+        position: max((len(h.get(position, ())) for h in by_team.values()), default=0)
+        for position in positions
+    }
+    labels = [
+        (position, rank)
+        for position in positions
+        for rank in range(depth[position])
+        if depth[position]
+    ]
+    index = pd.Index(
+        [
+            f"{position} {rank + 1}" if depth[position] > 1 else position
+            for position, rank in labels
+        ],
+        name="protected",
+    )
+    columns = {
+        team: [
+            cell.format(
+                name=held[position][rank].name,
+                position=position,
+                value=held[position][rank].value,
+            )
+            if rank < len(held.get(position, ()))
+            else "—"
+            for position, rank in labels
+        ]
+        for team, held in by_team.items()
+    }
+    return pd.DataFrame(columns, index=index)
+
+
+def protection_frame(outcome: ScenarioOutcome) -> pd.DataFrame:
+    """Who each original team pulled off the table in each protection round.
+
+    Empty when the scenario's draft ran in a single pass — there are no
+    protection rounds to report.
+    """
+    columns = [
+        "protection_round",
+        "roster_id",
+        "team_name",
+        "n_protected",
+        "value_protected",
+        "players",
+    ]
+    staged = outcome.staged
+    if staged is None or not staged.protections:
+        return pd.DataFrame(columns=columns)
+    df = pd.DataFrame([e.as_row() for e in staged.protections], columns=columns)
+    return df.sort_values(
+        ["protection_round", "value_protected"], ascending=[True, False]
+    ).reset_index(drop=True)
+
+
+def staged_comparison(outcomes: Mapping[str, ScenarioOutcome]) -> pd.DataFrame:
+    """Several staged formats side by side, on what the new teams end up with.
+
+    ``players_pulled_back`` counts the whole league's protection-round picks, not
+    one team's, so it reads against ``pool_at_start`` rather than against a
+    format's per-team :attr:`~ff_expansion.staged.StagedFormat.protected_in_rounds`.
+
+    The two gap columns are the headline: ``per_team_starter_gap`` is what each
+    original team would have to donate on top to lift the expansion starting
+    lineups to the weakest post-draft existing lineup, and
+    ``per_team_total_gap`` the same for whole-roster value (see
+    :class:`ExpansionGap`). Lower is a format that hands over more.
+    """
+    rows = []
+    for label, outcome in outcomes.items():
+        gap = expansion_gap(outcome)
+        expansion = outcome.after_expansion
+        staged = outcome.staged
+        rows.append(
+            {
+                "scenario": label,
+                "picks_per_team": outcome.draft.target_roster_size,
+                "pool_at_start": len(outcome.plan.pool()),
+                "players_pulled_back": sum(len(e.assets) for e in staged.protections)
+                if staged
+                else 0,
+                "drafted_value": total_value(
+                    [s.asset for s in outcome.draft.selections]
+                ),
+                "expansion_starters": _mean(v.starter_value for v in expansion),
+                "expansion_total": _mean(v.total_value for v in expansion),
+                "per_team_starter_gap": gap.per_existing_team_starter,
+                "per_team_total_gap": gap.per_existing_team,
+                "lineups_complete": staged.lineups_complete if staged else True,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def free_agency_frame(result: FreeAgencyResult) -> pd.DataFrame:
     if not result.signings:
         return pd.DataFrame(
@@ -456,6 +641,54 @@ def free_agent_bench_tier_frame(
     return df.sort_values(["tier", "value"], ascending=[True, False]).reset_index(
         drop=True
     )
+
+
+def signings_by_team_frame(
+    result: FreeAgencyResult,
+    *,
+    phase: str = "expansion",
+    cell: str = "{name}",
+) -> pd.DataFrame:
+    """Who each team signed in free agency, one column per team.
+
+    Rows are rounds, because both phases of free agency are round-robin: the
+    expansion teams alternate until their rosters are full, then the existing
+    teams replace what they lost, one apiece per pass in the order their
+    players came off the board. So row 3 is every team's third signing, not the
+    third signing overall, and a team that signed fewer than another gets an em
+    dash in the rounds it never reached.
+
+    ``phase`` picks which half to show — ``"expansion"`` for the new teams
+    filling out rosters, ``"existing"`` for the original teams replacing
+    losses. Columns come out in the order the teams first signed. The
+    free-agency counterpart of :func:`drafted_lineup_frame`, laid out the same
+    way so the two can be read side by side.
+    """
+    by_team: dict[int, list] = {}
+    names: dict[int, str] = {}
+    for signing in sorted(result.signings, key=lambda s: s.order):
+        if signing.phase != phase:
+            continue
+        by_team.setdefault(signing.roster_id, []).append(signing)
+        names[signing.roster_id] = signing.team_name
+
+    depth = max((len(v) for v in by_team.values()), default=0)
+    columns = {
+        names[roster_id]: [
+            cell.format(
+                name=signings[i].asset.name,
+                order=signings[i].order,
+                position=signings[i].asset.position,
+                value=signings[i].asset.value,
+            )
+            if i < len(signings)
+            else "—"
+            for i in range(depth)
+        ]
+        for roster_id, signings in by_team.items()
+    }
+    index = pd.Index(range(1, depth + 1), name="round")
+    return pd.DataFrame(columns, index=index)
 
 
 def losses_frame(outcome: ScenarioOutcome) -> pd.DataFrame:

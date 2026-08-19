@@ -26,6 +26,7 @@ from .scenarios import (
     build_exposure_plan,
 )
 from .sleeper import SleeperClient
+from .staged import StagedDraftResult, StagedFormat, simulate_staged_draft
 from .teams import TeamValuation, value_team, value_teams
 from .valuation import (
     PlayerInfo,
@@ -44,6 +45,7 @@ __all__ = [
     "load_league",
     "run_equal_count_scenarios",
     "run_scenario_grid",
+    "run_staged_formats",
     "sweep_roster_targets",
 ]
 
@@ -183,6 +185,8 @@ class ScenarioOutcome:
     after_existing: list[TeamValuation]
     after_expansion: list[TeamValuation]
     settings: LeagueSettings
+    staged: StagedDraftResult | None = None
+    """Set when the draft ran in stages; ``None`` for a single-pass draft."""
 
     @property
     def after(self) -> list[TeamValuation]:
@@ -261,6 +265,62 @@ class ExpansionAnalysis:
             max_losses_per_team=max_losses_per_team,
         )
 
+        return self._finish(
+            name=name or strategy.name,
+            plan=plan,
+            draft=draft,
+            draft_order=draft_order,
+            run_free_agents=run_free_agents,
+        )
+
+    def run_staged(
+        self,
+        strategy: ExposureStrategy,
+        draft_format: StagedFormat,
+        *,
+        draft_order: DraftOrder | None = None,
+        run_free_agents: bool = True,
+        name: str | None = None,
+    ) -> ScenarioOutcome:
+        """Build the exposure plan, run a staged draft against it, then free agency.
+
+        ``strategy`` decides the opening protection — what is on the table before
+        anyone picks — and ``draft_format`` decides what happens after: how many
+        players go in each draft round, how many any one team can lose in it, and
+        how much more each team protects in between. The roster target comes from
+        the format (:attr:`~ff_expansion.staged.StagedFormat.picks_per_team`)
+        rather than from the config, since in a staged draft the rounds *are* the
+        target.
+        """
+        plan = build_exposure_plan(strategy, self.snapshot.valuations, self.context)
+        staged = simulate_staged_draft(
+            plan,
+            self.snapshot.rosters,
+            self.settings,
+            new_teams=self.config.new_teams,
+            draft_format=draft_format,
+            draft_order=draft_order or self.config.draft_order,
+        )
+        return self._finish(
+            name=name or draft_format.name,
+            plan=plan,
+            draft=staged.draft,
+            draft_order=draft_order,
+            run_free_agents=run_free_agents,
+            staged=staged,
+        )
+
+    def _finish(
+        self,
+        *,
+        name: str,
+        plan: ExposurePlan,
+        draft: DraftResult,
+        draft_order: DraftOrder | None,
+        run_free_agents: bool,
+        staged: StagedDraftResult | None = None,
+    ) -> ScenarioOutcome:
+        """Run free agency over a finished draft and value everybody afterwards."""
         if run_free_agents:
             fa = run_free_agency(
                 draft,
@@ -280,7 +340,7 @@ class ExpansionAnalysis:
             expansion_rosters = draft.expansion_rosters
 
         return ScenarioOutcome(
-            name=name or strategy.name,
+            name=name,
             plan=plan,
             draft=draft,
             free_agency=fa,
@@ -288,6 +348,7 @@ class ExpansionAnalysis:
             after_existing=value_teams(existing_rosters, self.settings),
             after_expansion=value_teams(expansion_rosters, self.settings),
             settings=self.settings,
+            staged=staged,
         )
 
     def run_all(
@@ -325,6 +386,30 @@ def run_scenario_grid(
                 **kwargs,  # type: ignore[arg-type]
             )
     return out
+
+
+def run_staged_formats(
+    analysis: ExpansionAnalysis,
+    strategy: ExposureStrategy,
+    formats: Sequence[StagedFormat] | Mapping[str, StagedFormat],
+    **kwargs: object,
+) -> dict[str, ScenarioOutcome]:
+    """Run one opening protection rule against several staged formats.
+
+    The opening protection is held fixed on purpose: the question these formats
+    ask is what the *later* rounds do — how many players go at a time, and how
+    much protecting in between is worth — which only reads cleanly if everyone
+    starts from the same board.
+    """
+    items = (
+        formats.items()
+        if isinstance(formats, Mapping)
+        else [(f.name, f) for f in formats]
+    )
+    return {
+        label: analysis.run_staged(strategy, draft_format, name=label, **kwargs)  # type: ignore[arg-type]
+        for label, draft_format in items
+    }
 
 
 def run_equal_count_scenarios(

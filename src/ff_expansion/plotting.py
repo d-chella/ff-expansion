@@ -903,6 +903,8 @@ def plot_value_lost(
     theme: VizTheme = LIGHT,
     ax: Axes | None = None,
     show_pct: bool = True,
+    title: str | None = None,
+    subtitle: str | None = None,
     anonymize: bool = False,
 ) -> Axes:
     """Value each existing team gave up, worst hit first.
@@ -910,6 +912,16 @@ def plot_value_lost(
     Magnitude on one axis, so a single-hue sequential encoding: darker bars are
     bigger losses. Every row here is a pre-expansion team (expansion teams have
     nothing to lose yet), so ``anonymize`` always labels rows ``Current N``.
+
+    ``show_pct=False`` labels each bar with the value alone. Use it where a
+    rule takes the same number of players from everyone, or where several of
+    these charts are read side by side and the extra numbers only get in the
+    way of comparing the bars.
+
+    ``title`` and ``subtitle`` override the headings. Both default to
+    describing the scenario and the bar labels; pass ``subtitle=""`` to drop
+    the second line, and a ``title`` containing a newline to use the space it
+    frees for a scenario name too long to sit on one line.
     """
     df = losses_frame(outcome)
     anon = _anonymous_labels(df["value_lost"].tolist(), [False] * len(df))
@@ -946,12 +958,13 @@ def plot_value_lost(
     _category_axis(ax, x, names)
     ax.set_ylim(0, top * 1.24)
     _style(ax, theme)
-    _title(
-        ax,
-        theme,
-        f"Value lost per team — {outcome.name}",
-        "Label shows value, share of team total, and assets lost",
-    )
+    if subtitle is None:
+        subtitle = (
+            "Label shows value, share of team total, and assets lost"
+            if show_pct
+            else "Label shows value lost"
+        )
+    _title(ax, theme, title or f"Value lost per team — {outcome.name}", subtitle)
     fig.tight_layout()
     return ax
 
@@ -962,6 +975,7 @@ def plot_losses(
     theme: VizTheme = LIGHT,
     axes: Sequence[Axes] | None = None,
     title: str | None = None,
+    show_pct: bool = True,
     anonymize: bool = False,
 ) -> Sequence[Axes]:
     """What each existing team gave up: players on the left, value on the right.
@@ -971,6 +985,11 @@ def plot_losses(
     reads straight across; anonymized labels follow that same value-lost
     ranking in both panels for the same reason. Every row here is a
     pre-expansion team, so ``anonymize`` always labels rows ``Current N``.
+
+    ``show_pct=False`` labels the value bars with the value alone. Worth doing
+    when several of these charts are read side by side: the share of a team's
+    total is a second number on a second scale, and it competes with the
+    comparison the row of charts is there to make.
     """
     df = losses_frame(outcome)
     anon = _anonymous_labels(df["value_lost"].tolist(), [False] * len(df))
@@ -1005,7 +1024,7 @@ def plot_losses(
         _category_axis(ax, y, names)
         for i, value in enumerate(values):
             text = fmt.format(value)
-            if column == "value_lost":
+            if show_pct and column == "value_lost":
                 text += f"\n({df['pct_of_total'].iloc[i]:.0f}%)"
             ax.text(
                 i,
@@ -1156,6 +1175,12 @@ def plot_scenario_comparison(
     Deliberately faceted rather than plotted on twin axes — these metrics live
     on different scales and a second y-axis would invite false comparisons.
 
+    Every panel keeps the order ``outcomes`` was given in, rather than ranking
+    each metric independently. The facets share one categorical axis, so a
+    scenario has to sit in the same place in all of them: sorting per panel puts
+    the same scenario in three different positions and makes reading across
+    them a lookup rather than a glance.
+
     No ``anonymize`` parameter: the y-axis is scenario names, not teams, so
     there's no team identity here to anonymize.
     """
@@ -1171,14 +1196,14 @@ def plot_scenario_comparison(
     else:
         fig = axes[0].figure
 
+    names = df.index.tolist()
+    x = list(range(len(names)))
     for ax, metric in zip(axes, metrics, strict=True):
-        series = df[metric].sort_values(ascending=False)
-        values = series.tolist()
-        x = list(range(len(values)))
+        values = df[metric].tolist()
         ax.bar(x, values, width=_BAR_HEIGHT, color=theme.series[0])
         span = max(values, default=1.0) or 1.0
         _value_labels(ax, x, values, theme, span)
-        _category_axis(ax, x, series.index.tolist())
+        _category_axis(ax, x, names)
         ax.set_ylim(0, span * 1.18)
         _style(ax, theme)
         _title(ax, theme, metric.replace("_", " "))
