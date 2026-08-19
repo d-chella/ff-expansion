@@ -305,6 +305,42 @@ players any one team loses — once a team hits the cap its remaining exposed
 players come off the board. Donated picks/taxi bypass the draft and go straight
 to the new teams, spread by value.
 
+`simulate_phased_draft` (in `phased.py`) is the one rule where protection is
+not settled before the draft starts. Each existing team protects its best
+2 QB / 2 RB / 2 WR / 1 TE up front (`PositionalProtectStrategy`,
+`DEFAULT_POSITION_PROTECTIONS`), then the draft alternates `DraftRound` and
+`ProtectionRound` phases: a draft round takes `picks_per_team` players per new
+team with at most `max_per_existing_team` from any one existing roster, and the
+expansion team that picks first alternates round to round; a protection round
+lets every existing team pull its most valuable remaining players off the
+board. Draft-round picks must total `starter_count` — the rule is defined by
+the new teams finishing startable, so a sequence that would not do that raises
+rather than quietly producing a short roster. `ExpansionAnalysis.run_phased`
+returns a normal `ScenarioOutcome` plus the `PhasedDraftResult` phase history,
+so every existing frame and chart works on it unchanged. Notebook 07 compares
+three sequences.
+
+`development_min_value` is a hard floor on the development asset the
+nomination rules ask for, threaded through `STANDARD_EXPOSURES`. Unlike
+`value_ceiling` — a preference that bends so a thin roster can still meet its
+nomination count — nothing below the floor is added back: a team holding
+nothing that good offers no development asset at all rather than a token one
+that satisfies the count while handing over nothing. Only rules 4 and 5 have a
+development slot to floor; rule 3 is a bare count and the protect rules have
+none.
+
+`position_limits` (`draft_position_limits` on `ExpansionAnalysis.run` and
+`run_scenario_grid`) caps how many players at a position one expansion team
+drafts. Best-available otherwise stacks a flex-eligible position: this league
+starts a TE plus two flexes, and a flex is TE-eligible, so the board will
+happily hand a new team three starting tight ends — which no manager actually
+does. `{"TE": 1}` leaves the flexes to backs and receivers. The cap is a
+preference, not a rule of the draft: if honouring it would leave nothing to
+pick it yields, so a cap can never stall the draft or short a roster. Notebook
+05 sets it; the others leave it empty. Free agency keeps its own separate caps
+(`DEFAULT_POSITION_LIMITS`), which apply to the finished roster rather than to
+one pick.
+
 `RosterTarget` controls how full the new rosters get: `.starters()`, `.full()`,
 `.of(n)`, or `.between(0.5)` for something in between.
 
@@ -329,27 +365,138 @@ of the pool. Pass `rookies_in_free_agency=True` to `load_league` to include them
 `loss_range` (the gap between the hardest- and least-hit team) and
 `min_value_lost` — a zero there means some team gave up nothing at all.
 
-`ff_expansion.plotting` renders the matching charts — `plot_team_values`,
-`plot_starter_bench_baselines`, `plot_starter_bench_values`,
+`expansion_gap(outcome)` measures every expansion team against the weakest
+post-draft existing team on three benchmarks (starters, bench, total — see
+`ExpansionGap` for why they aren't just added together) and floors each gap at
+zero. `expansion_gap_frame` exposes the same `by_team` table on its own,
+including `starter_pct_of_weakest` / `total_pct_of_weakest` — each expansion
+team's starter/total value as a share of that same benchmark, so 100% reads as
+level with the floor.
+
+For protect-style rules — no value floor, so nothing guarantees the new teams
+land anywhere near competitive — `protection_gap_donation(outcome)` prices a
+concrete fix: the average pick every existing team would owe to close the
+starter gap, split evenly and labelled against whichever real pick in the
+league's own market prices closest to it. `apply_protection_gap_donation`
+applies it: the picks land in the expansion teams' `picks` (so every extras
+chart already picks them up) and are charged to the donating team as a loss.
+`equivalent_pick(valuations, value, season=...)` answers the same question for
+any figure and any season — which round in that year's market prices closest,
+and how many of it the value comes to. Notebook 07 uses it to put the
+starter-gap and total-gap donations into both 2027 and 2028 picks, so the
+league can settle the same debt from whichever year it prefers.
+
+Pass `min_pick_season` to keep the label off years that are already thick with
+trades — unlike the nomination rules' development slot, nobody actually chooses
+this pick, so it should name a season the whole league could still offer one
+from.
+
+`ff_expansion.plotting` renders the matching charts — `plot_league_landscape`,
+`plot_team_values`, `plot_starter_bench_baselines`, `plot_starter_bench_values`,
 `plot_positional_starter_values`, `plot_value_with_extras`, `plot_value_lost`,
 `plot_expansion_vs_existing`, `plot_losses` (players and value side by side),
 `plot_scenario_comparison`, `plot_scenario_grid`, and `expansion_dashboard` for
 the whole set. Pass `theme=DARK` for dark-surface colors, and
-`anonymize=True` to relabel teams `Current N` / `Expansion N`.
+`anonymize=True` to relabel every team `Rank N`.
+
+Anonymized labels are one ranking over the whole chart, not one per group, so
+the number itself never says which side of the expansion a bar sits on — colour
+alone carries that. Ranks are per-panel, by whatever that panel measures, so a
+team's number changes between panels and between charts; that is what keeps the
+labelling anonymous rather than a stable alias.
+
+No chart draws values over its bars — not totals, not percentages, named or
+anonymized. Magnitude is carried by the axis and by bar length; a direct label
+duplicates the axis on a named chart and re-identifies a real team on an
+anonymized one. The exception is `plot_expansion_vs_existing`, whose dot labels
+are the only quantitative readout a strip chart has.
+
+Figures are sized for a slide. Every one fits inside a column of a standard
+16:9 deck — at most `MAX_WIDTH` (80% of slide width) by `MAX_HEIGHT` (75% of
+slide height) — so a chart can be pasted in without PowerPoint rescaling it and
+throwing the text sizes off. Multi-panel charts stack their panels vertically,
+one column of rows, so each panel keeps the full width and comes out wide and
+short; `plot_expansion_vs_existing` is the one exception, since its panels each
+occupy a single x position and stacking them would waste the width. Height is a
+ceiling split between panels, not a per-panel allowance, so a three-panel chart
+is no taller than a two-panel one. `save_figure` writes with a tight bounding
+box, which grows the file past `figsize`, so the drawing box is held a little
+under the cap and the written PNG lands inside it.
+
+Category labels are set horizontally when the longest one fits in a bar slot
+and rotated only when it does not — rotation costs about half an inch of height,
+which is most of the bars on a stacked panel. The fit is measured against the
+real rendered text, not estimated from the character count.
 
 All of them are vertical bar charts, ordered highest-first from the left.
 `plot_positional_starter_values` groups by position with one bar per team
 inside each group, and takes `phase="before"` / `phase="after"` to draw one
 side of a comparison frame at a time.
 
+`plot_league_landscape` is the whole-league overview: total, starter and bench
+value as three panels stacked top to bottom so each keeps the full plot width,
+which is what makes the spread between best and worst legible. Each panel ranks
+on its own metric, so a team moves between them — that movement is the point.
+Pass `expansion_roster_ids` to place new teams against the current league (they
+take the accent hue, everyone else drops to gray); leave it out for the
+pre-expansion picture, where nothing is singled out. It draws no baseline — it
+is meant to be read as shape, and the baseline belongs on the chart that
+defines it.
+
+A baseline is drawn only where it is the thing being measured against. That is
+`plot_starter_bench_baselines`, the chart whose subject it is, in the notebooks
+where a floor governs the rule (00 and the nomination rules 03-05) — plus the
+before-draft positional chart in rule 5, where a nomination of one player per
+position has to clear each position's floor, so the rule is the reference line.
+
+No post-expansion chart carries one. `plot_starter_bench_values` and
+`plot_positional_starter_values` still accept `baselines` as an option, but the
+notebooks pass it only in the rule-5 case above: a reference line repeated
+across every later chart stops reading as the constraint it is and becomes
+background furniture, and on the protect rules (01-02) there is no floor to
+draw in the first place.
+
 `plot_value_with_extras` stacks assets held outside the active roster —
 taxi players and picks — on top of the roster bar, **for the expansion teams
 only**. An established taxi squad and years of draft capital would otherwise
 swamp the handful of development assets the new teams pick up.
 
+`expansion_lineup_frame` is the roster view rather than the value view: each
+expansion team's best starting lineup, slots down the rows and teams across the
+columns, names only. Repeated slots are numbered (`RB 1`, `RB 2`) and ones that
+appear once are not. Every other frame carries the values, so this one answers
+the question they cannot — who a rule actually leaves the new teams starting.
+
+It shows the **draft alone** by default (`drafted_only=True`). Free agency is
+open to everyone and plays out the same way whichever exposure rule the league
+picks, so a waiver-wire signing sliding into a starting slot would credit the
+draft for something the draft did not do. Pass `drafted_only=False` for the
+lineup a team would actually field on opening day. `lineup_frame(valuations)`
+is the same table for any set of teams — notebook 06 uses it for rosters that
+were never drafted at all.
+
 `save_figure(axes, path)` writes whatever a plotting function returned,
-creating parent directories; the notebooks use it to file every chart under
-`report/<notebook>/`.
+creating parent directories, taking the format from the suffix; the notebooks
+use it to file every chart under `report/<notebook>/`. Setting the notebooks'
+`ANONYMIZE_PLOTS = True` and pointing `REPORT_DIR` at `../report/anonymous`
+produces the same set of figures with every team anonymized, which is what
+`report/anonymous/<notebook>/` holds — the version safe to share with the
+league before the rules are settled.
+
+The anonymized set is written as **SVG as well as PNG** (`FIGURE_FORMATS` in
+the notebook parameters), because it is the set that ends up in a deck and SVG
+is what survives being restyled. Two things make those files worth editing
+rather than redrawing:
+
+- **Text stays text.** Matplotlib converts strings to glyph outlines by
+  default, which renders anywhere but leaves a design tool a pile of anonymous
+  paths. `save_figure` sets `svg.fonttype: "none"`, so every label is a real
+  `<text>` element that can be retyped, recoloured or reflowed. The tradeoff is
+  that the font has to be available when the file is opened; a substituted one
+  shifts metrics slightly rather than breaking the file.
+- **Output is stable.** A fixed `svg.hashsalt` and a suppressed date stamp mean
+  re-running a notebook rewrites byte-identical files, so `report/` only shows
+  a diff when a chart actually changed.
 
 ## Layout
 
@@ -366,12 +513,15 @@ src/ff_expansion/
   scenarios.py    exposure strategies
   draft.py        expansion draft simulation
   freeagency.py   post-draft free agency
+  phased.py       draft rounds interleaved with protection rounds
   pipeline.py     load_league, ExpansionAnalysis, ScenarioOutcome, the grid runner
   store.py        save a league locally so several notebooks share one fetch
   reporting.py    pandas views
   plotting.py     matplotlib charts
-notebooks/        00 loads and saves; 01-05 one exposure rule each; 06 the base case
+notebooks/        00 loads and saves; 01-05 one exposure rule each; 06 the base
+                  case; 07 positional protection with mid-draft protection rounds
 report/           figures for the write-up, one subfolder per notebook
+report/anonymous/ the same figures anonymized, PNG + editable SVG, safe to circulate
 data/league/      saved payloads (gitignored; regenerate with notebook 00)
 tests/            offline; no network calls
 ```

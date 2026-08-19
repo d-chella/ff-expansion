@@ -8,8 +8,9 @@ and reporting work across all of them.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Protocol
 
 from .baselines import Baselines
@@ -25,6 +26,7 @@ from .teams import TeamValuation
 
 __all__ = [
     "DEFAULT_NOMINATION_CEILING",
+    "DEFAULT_POSITION_PROTECTIONS",
     "STANDARD_EXPOSURES",
     "STANDARD_SCENARIOS",
     "ExposurePlan",
@@ -34,6 +36,7 @@ __all__ = [
     "NominatePerPositionStrategy",
     "NominateValueStrategy",
     "PickDonationTopUp",
+    "PositionalProtectStrategy",
     "ProtectStrategy",
     "ScenarioContext",
     "TeamExposure",
@@ -48,6 +51,18 @@ __all__ = [
 #: ceiling makes that explicit rather than relying on the value floors to be
 #: small enough that it never comes up.
 DEFAULT_NOMINATION_CEILING: float = 5000.0
+
+#: Quota of the most valuable players at each position a team protects
+#: up front, both for :class:`PositionalProtectStrategy` on its own and as the
+#: initial-protection rule inside the phased protect-and-draft mechanic (see
+#: :func:`~ff_expansion.phased.simulate_phased_draft`). Positions absent from
+#: the mapping are not protected at all. A ``MappingProxyType`` rather than a
+#: plain ``dict`` so it can be shared as a mutable-looking default — on the
+#: function *and* the dataclass field below — without either one risking a
+#: shared mutation.
+DEFAULT_POSITION_PROTECTIONS: Mapping[str, int] = MappingProxyType(
+    {"QB": 2, "RB": 2, "WR": 2, "TE": 1}
+)
 
 
 def _under_ceiling(
@@ -382,6 +397,59 @@ class ProtectStrategy:
 
 
 # ---------------------------------------------------------------------------
+# Strategy 1b: protect the top N players at each position.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class PositionalProtectStrategy:
+    """Each team protects its most valuable players at each position.
+
+    Where :class:`ProtectStrategy` protects a flat number of players (a
+    lineup's worth, or a fixed count) with no regard for position,
+    ``position_protections`` protects a quota per position instead — the shape
+    a manager actually reasons in ("my two best backs", "my starting tight
+    end"), and the shape the phased protect-and-draft mechanic needs so a
+    single deep position cannot crowd every protected slot. Positions absent
+    from the mapping are not protected at all; a team with fewer than the
+    quota at a position just protects what it has — it cannot protect what it
+    does not own.
+
+    Everything else on the normalized roster is exposed. Taxi players are
+    exposed only if ``expose_taxi`` is set, matching :class:`ProtectStrategy`.
+
+    Used both as a standalone :class:`ExposureStrategy` — the notebook's
+    up-front exposure view — and internally by
+    :func:`~ff_expansion.phased.simulate_phased_draft`, which calls
+    :meth:`build` directly so the two never define "initial protection"
+    two different ways.
+    """
+
+    position_protections: Mapping[str, int] = DEFAULT_POSITION_PROTECTIONS
+    expose_taxi: bool = False
+    name: str = "protect-positional"
+
+    def build(self, team: TeamValuation, ctx: ScenarioContext) -> TeamExposure:
+        roster = sorted(team.normalized_players, key=lambda a: (-a.value, a.name))
+        protected: list[Asset] = []
+        for position, quota in self.position_protections.items():
+            at_position = [a for a in roster if a.position == position]
+            protected.extend(at_position[:quota])
+
+        protected_ids = {a.asset_id for a in protected}
+        exposed = [a for a in roster if a.asset_id not in protected_ids]
+        if self.expose_taxi:
+            exposed.extend(team.taxi)
+        exposed = [a for a in exposed if not a.is_replacement]
+        exposed.sort(key=lambda a: (-a.value, a.name))
+
+        quotas = ", ".join(f"{n} {p}" for p, n in self.position_protections.items())
+        return _exposure(
+            team, protected=protected, exposed=exposed, note=f"protected {quotas}"
+        )
+
+
+# ---------------------------------------------------------------------------
 # Strategy 2: each team nominates a fixed number of players.
 # ---------------------------------------------------------------------------
 
@@ -538,6 +606,11 @@ class NominateValueStrategy:
     development_pick_seasons: Sequence[int] | None = None
     """Pick seasons the development slot accepts. ``None`` means the season
     after the league's current one — next year's rookie draft."""
+    development_min_value: float | None = None
+    """Hard floor on the development asset. A team with nothing worth this much
+    offers no development asset rather than a token one — the slot is there to
+    move a real asset, and a cheap one satisfies the count while handing over
+    nothing."""
     name: str = "nominate-value"
 
     def __post_init__(self) -> None:
@@ -577,7 +650,11 @@ class NominateValueStrategy:
 
         development = (
             _development_candidates(
-                team, ctx, self.development_pick_seasons, self.value_ceiling
+                team,
+                ctx,
+                self.development_pick_seasons,
+                self.value_ceiling,
+                self.development_min_value,
             )
             if self.development_slot
             else []
@@ -671,6 +748,7 @@ def _development_candidates(
     ctx: ScenarioContext,
     pick_seasons: Sequence[int] | None,
     ceiling: float | None,
+    floor: float | None = None,
 ) -> list[Asset]:
     """Taxi-eligible players and qualifying picks, one kept per distinct value.
 
@@ -678,6 +756,12 @@ def _development_candidates(
     each value stops a roster holding six identical future picks from
     multiplying the search for nothing. ``pick_seasons`` defaults to the season
     after the league's current one — next year's rookie draft.
+
+    ``floor`` is a hard minimum on what the development slot may be filled
+    with. Unlike ``ceiling`` — a preference that bends so a thin roster can
+    still meet its nomination count — nothing is added back below the floor:
+    the slot exists to hand over a real asset, and a team with nothing that
+    good offers no development asset at all rather than a token one.
     """
     seasons = pick_seasons
     if seasons is None:
@@ -690,6 +774,8 @@ def _development_candidates(
         if not a.is_replacement and ctx.settings.is_taxi_eligible(a)
     ]
     candidates += [a for a in team.picks if a.pick_id and a.pick_id.season in wanted]
+    if floor is not None:
+        candidates = [a for a in candidates if a.value >= floor]
     candidates = _under_ceiling(candidates, ceiling, min_count=1)
 
     by_value: dict[float, Asset] = {}
@@ -751,6 +837,11 @@ class NominatePerPositionStrategy:
     development_pick_seasons: Sequence[int] | None = None
     """Pick seasons the development slot accepts. ``None`` means the season
     after the league's current one — next year's rookie draft."""
+    development_min_value: float | None = None
+    """Hard floor on the development asset. A team with nothing worth this much
+    offers no development asset rather than a token one — the slot is there to
+    move a real asset, and a cheap one satisfies the count while handing over
+    nothing."""
     resolution: float = 25.0
     value_ceiling: float | None = DEFAULT_NOMINATION_CEILING
     """Players worth more than this are not nominated. ``None`` lifts the cap.
@@ -782,7 +873,11 @@ class NominatePerPositionStrategy:
 
         development = (
             _development_candidates(
-                team, ctx, self.development_pick_seasons, self.value_ceiling
+                team,
+                ctx,
+                self.development_pick_seasons,
+                self.value_ceiling,
+                self.development_min_value,
             )
             if self.development_slot
             else []
@@ -1095,6 +1190,7 @@ def STANDARD_EXPOSURES(
     *,
     protect_count: int | None = None,
     value_ceiling: float | None = DEFAULT_NOMINATION_CEILING,
+    development_min_value: float | None = None,
 ) -> list[ExposureScenario]:
     """The five exposure rules, run against a starters-only roster target.
 
@@ -1129,6 +1225,11 @@ def STANDARD_EXPOSURES(
 
     Rules 3, 4 and 5 all nominate through the solvers in
     :mod:`ff_expansion.nomination` and cap nominations at ``value_ceiling``.
+
+    ``development_min_value`` is a hard floor on the development asset, which
+    only rules 4 and 5 ask for — rule 3 is a bare count with no development
+    slot, so the floor does not reach it. A team holding nothing that good
+    offers no development asset rather than a token one.
     Rules 3 and 4 carry two extra constraints:
 
     - each team must expose at least one QB if it has one. This is a
@@ -1194,6 +1295,7 @@ def STANDARD_EXPOSURES(
                 include_taxi=True,
                 development_slot=True,
                 value_ceiling=value_ceiling,
+                development_min_value=development_min_value,
             ),
             description=(
                 "Equal count plus a taxi-eligible player or future pick, "
@@ -1204,7 +1306,9 @@ def STANDARD_EXPOSURES(
         ExposureScenario(
             name="5. nominate one per position",
             strategy=lambda _: NominatePerPositionStrategy(
-                include_taxi=True, value_ceiling=value_ceiling
+                include_taxi=True,
+                value_ceiling=value_ceiling,
+                development_min_value=development_min_value,
             ),
             max_losses_per_team="equal-share",
             description=(

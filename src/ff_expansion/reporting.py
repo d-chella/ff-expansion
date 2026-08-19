@@ -2,29 +2,37 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from statistics import fmean
 
 import pandas as pd
 
 from .baselines import BASELINE_POSITIONS, Baselines
-from .draft import DraftResult
+from .config import DraftOrder
+from .draft import GAP_DONATION_POOL, DraftResult
 from .freeagency import FreeAgencyResult
-from .models import total_value
+from .models import Asset, AssetGroup, AssetKind, DraftPickId, total_value
 from .pipeline import ScenarioOutcome
 from .scenarios import ExposurePlan
-from .teams import TeamValuation
+from .teams import TeamValuation, value_teams
 
 __all__ = [
     "BENCH_TIERS",
     "ExpansionGap",
+    "PickEquivalent",
+    "ProtectionDonation",
+    "apply_protection_gap_donation",
     "baseline_frame",
     "before_after_frame",
     "compare_scenarios",
     "development_frame",
     "draft_frame",
+    "equivalent_pick",
     "expansion_gap",
     "expansion_gap_frame",
+    "expansion_lineup_frame",
     "exposed_players_frame",
     "exposure_frame",
     "free_agency_frame",
@@ -34,10 +42,12 @@ __all__ = [
     "free_agent_value_frame",
     "grid_frame",
     "grid_matrix",
+    "lineup_frame",
     "losses_frame",
     "positional_baseline_frame",
     "positional_starter_comparison",
     "positional_starter_frame",
+    "protection_gap_donation",
     "roster_frame",
     "scenario_summary",
     "team_value_frame",
@@ -718,6 +728,12 @@ def expansion_gap(outcome: ScenarioOutcome) -> ExpansionGap:
 
     Every gap is floored at zero: a team that landed at or above a benchmark
     isn't owed anything back on it.
+
+    ``by_team`` also carries ``starter_pct_of_weakest``/``total_pct_of_weakest``
+    — each expansion team's starter/total value as a percentage of the same
+    benchmark its gap is measured against (the weakest existing team on that
+    metric), so 100% means level with the floor and the gap columns are just
+    ``(100 - pct)%`` of the benchmark in dollar terms.
     """
     existing = outcome.after_existing
     n_existing_teams = len(existing)
@@ -741,6 +757,8 @@ def expansion_gap(outcome: ScenarioOutcome) -> ExpansionGap:
         "starter_value",
         "bench_value",
         "total_value",
+        "starter_pct_of_weakest",
+        "total_pct_of_weakest",
         "starter_gap",
         "bench_gap",
         "total_gap",
@@ -756,6 +774,14 @@ def expansion_gap(outcome: ScenarioOutcome) -> ExpansionGap:
                 "starter_value": team.starter_value,
                 "bench_value": team.bench_value,
                 "total_value": team.total_value,
+                "starter_pct_of_weakest": (
+                    team.starter_value / benchmark_starter * 100
+                    if benchmark_starter
+                    else 0.0
+                ),
+                "total_pct_of_weakest": (
+                    team.total_value / benchmark_total * 100 if benchmark_total else 0.0
+                ),
                 "starter_gap": starter_gap,
                 "bench_gap": bench_gap,
                 "total_gap": max(0.0, benchmark_total - team.total_value),
@@ -790,6 +816,372 @@ def expansion_gap(outcome: ScenarioOutcome) -> ExpansionGap:
 def expansion_gap_frame(outcome: ScenarioOutcome) -> pd.DataFrame:
     """``ExpansionGap.by_team``, for symmetry with the other ``*_frame`` helpers."""
     return expansion_gap(outcome).by_team
+
+
+@dataclass(frozen=True, slots=True)
+class ProtectionDonation:
+    """The average pick each existing team would owe to close the starting-
+    lineup gap left by a protect-based scenario.
+
+    A protect rule (expose everything but the lineup) has no value floor, so
+    nothing in the exposure step guarantees the new teams end up competitive —
+    unlike the nomination rules, whose whole point is a floor. This prices what
+    it would take to make one up after the fact: every existing team owes the
+    same share, ``gap.total_starter_gap / n_existing_teams``, regardless of how
+    big a hand any one of them had in causing the shortfall.
+
+    It is necessarily computed post-hoc — the gap it closes is itself a
+    post-draft, post-free-agency quantity, so no exposure strategy could price
+    it in while deciding what to expose. ``pick_round``/``pick_season`` are not
+    the pick actually used (a flat, equal-value asset is simpler to reason
+    about and keeps the total exact); they name whichever real round in the
+    league's own pick market prices closest to it, purely so the number reads
+    as "about a 3rd" instead of a bare figure.
+    """
+
+    pick_value: float
+    """Value of the average pick, per existing team."""
+    pick_round: int | None
+    pick_season: int | None
+    n_existing_teams: int
+    pick_reference_value: float | None = None
+    """What the named round actually trades for in the league's own market.
+
+    Kept so the label can say how many of that pick the donation comes to. The
+    named round is only the *closest* one; when the gap is bigger than any pick
+    a team holds, the closest is still well short, and calling that "about a
+    1st" would understate the ask by whatever the gap between them is.
+    """
+    by_expansion_team: dict[int, list[Asset]] = field(default_factory=dict)
+    """Donated-pick assets landing with each expansion roster id."""
+    by_existing_team: dict[int, Asset] = field(default_factory=dict)
+    """The one donated-pick asset charged to each existing roster id."""
+
+    @property
+    def total_value(self) -> float:
+        return self.pick_value * self.n_existing_teams
+
+    @property
+    def label(self) -> str:
+        if self.pick_value <= 0:
+            return "no donation needed"
+        return _pick_multiple_label(
+            self.pick_value,
+            self.pick_season,
+            self.pick_round,
+            self.pick_reference_value or 0.0,
+        )
+
+    def describe(self) -> str:
+        """Plain-English summary a commissioner could paste into a league chat."""
+        if self.pick_value <= 0:
+            return (
+                "The protected rosters already leave the new teams competitive "
+                "at starter — no top-up pick is needed."
+            )
+        team_word = "team" if self.n_existing_teams == 1 else "teams"
+        return (
+            f"Closing the starting-lineup gap this way costs each of the "
+            f"{self.n_existing_teams} existing {team_word} {self.pick_value:,.0f} "
+            f"in value — {self.label} — for {self.total_value:,.0f} in total, "
+            "split across the expansion teams."
+        )
+
+
+def _pick_multiple_label(
+    target_value: float, season: int | None, pick_round: int | None, reference: float
+) -> str:
+    """``~2028 1st``, or ``~1.7 x 2028 1st`` when the target outgrows one pick.
+
+    The nearest round can still be nowhere near the target: if the value is
+    worth more than any pick in that season, the closest is simply the richest
+    one, and naming it alone reads as though that pick is worth the whole
+    figure. Stating the multiple keeps the two apart.
+    """
+    if pick_round is None or season is None:
+        return f"{target_value:,.0f} in picks"
+    pick_id = DraftPickId(season=season, round=pick_round, original_roster_id=0)
+    if not reference:
+        return f"~{pick_id.label()}"
+    multiple = target_value / reference
+    # Within rounding of one pick, naming the pick alone is the clearer reading.
+    # Outside that it is not "about a 1st" in any useful sense.
+    if 0.9 <= multiple <= 1.1:
+        return f"~{pick_id.label()}"
+    return f"~{multiple:.1f} x {pick_id.label()}"
+
+
+@dataclass(frozen=True, slots=True)
+class PickEquivalent:
+    """What a given value is worth in one season's draft picks."""
+
+    season: int
+    target_value: float
+    pick_round: int | None
+    pick_value: float
+    """What that round trades for in the league's own market."""
+
+    @property
+    def multiple(self) -> float:
+        """How many of that pick the target value comes to."""
+        return self.target_value / self.pick_value if self.pick_value else 0.0
+
+    @property
+    def label(self) -> str:
+        return _pick_multiple_label(
+            self.target_value, self.season, self.pick_round, self.pick_value
+        )
+
+
+def equivalent_pick(
+    valuations: Sequence[TeamValuation], target_value: float, *, season: int
+) -> PickEquivalent:
+    """Which round in ``season`` prices closest to ``target_value``.
+
+    Priced off the picks the league's own teams hold, so the answer is in the
+    same market as everything else here rather than a generic pick chart. Use
+    :attr:`PickEquivalent.label` for the readable form — it says how many of
+    that pick the value comes to when it is worth more than one.
+    """
+    by_round: dict[int, list[float]] = defaultdict(list)
+    for team in valuations:
+        for pick in team.picks:
+            if pick.pick_id is not None and pick.pick_id.season == season:
+                by_round[pick.pick_id.round].append(pick.value)
+
+    if not by_round:
+        return PickEquivalent(
+            season=season, target_value=target_value, pick_round=None, pick_value=0.0
+        )
+
+    averages = {rnd: fmean(values) for rnd, values in by_round.items()}
+    best = min(averages, key=lambda rnd: abs(averages[rnd] - target_value))
+    return PickEquivalent(
+        season=season,
+        target_value=target_value,
+        pick_round=best,
+        pick_value=averages[best],
+    )
+
+
+def protection_gap_donation(
+    outcome: ScenarioOutcome,
+    *,
+    draft_order: DraftOrder | None = None,
+    min_pick_season: int | None = None,
+) -> ProtectionDonation:
+    """Price the average pick a protect-scenario's existing teams would owe to
+    close the post-draft starting-lineup gap, and work out where it lands.
+
+    Sized off :attr:`ExpansionGap.total_starter_gap` — the bench is left alone,
+    since the base case (see the free-agency notebook) already has the new
+    teams covering it on their own.
+
+    ``min_pick_season`` restricts which pick seasons the "about a 3rd" label is
+    drawn from to that season or later; it defaults to the league's next pick
+    season (no restriction beyond that). Nobody actually chooses this pick — it
+    is a synthetic, equal-value stand-in charged to every existing team alike,
+    unlike the nomination rules' development slot, where a team offers a real
+    pick of its own choosing — so it should be labelled from years that are
+    still realistically clean across the whole league, not whichever a
+    particular team happens to still hold from a season already thick with
+    trades. Set it explicitly where that matters; this function has no way to
+    know it on its own.
+
+    Distribution mirrors the development slot: an equal-value pick per existing
+    team, handed to the expansion teams in draft order (rotated so the same
+    team does not open every pool — see :data:`~ff_expansion.draft.GAP_DONATION_POOL`).
+
+    Pure — it only computes where the picks *would* land, it does not add them
+    to anyone's roster. Call :func:`apply_protection_gap_donation` for that;
+    this one is safe to call as often as you like just to preview the number.
+    """
+    gap = expansion_gap(outcome)
+    n_existing = gap.n_existing_teams
+    pick_value = gap.per_existing_team_starter
+    existing = outcome.after_existing
+    expansion = outcome.after_expansion
+
+    if pick_value <= 0 or n_existing == 0 or not expansion:
+        return ProtectionDonation(
+            pick_value=0.0,
+            pick_round=None,
+            pick_season=None,
+            n_existing_teams=n_existing,
+        )
+
+    floor_season = min_pick_season or (
+        outcome.settings.season + 1 if outcome.settings.season else None
+    )
+    pick_round, pick_season, pick_reference = _nearest_pick_round(
+        existing, pick_value, floor_season
+    )
+
+    by_existing: dict[int, Asset] = {}
+    donated: list[Asset] = []
+    for team in existing:
+        pick_id = (
+            DraftPickId(
+                season=pick_season, round=pick_round, original_roster_id=team.roster_id
+            )
+            if pick_round is not None and pick_season is not None
+            else None
+        )
+        asset = Asset(
+            asset_id=f"gap-donation-{team.roster_id}",
+            name=(pick_id.label() if pick_id else "average pick") + " (gap donation)",
+            kind=AssetKind.PICK,
+            group=AssetGroup.PICK,
+            position="PICK",
+            value=pick_value,
+            base_value=pick_value,
+            roster_id=team.roster_id,
+            pick_id=pick_id,
+        )
+        by_existing[team.roster_id] = asset
+        donated.append(asset)
+
+    order = (draft_order or DraftOrder()).sequence(
+        len(expansion), -(-len(donated) // len(expansion)), pool=GAP_DONATION_POOL
+    )
+    by_expansion: dict[int, list[Asset]] = {t.roster_id: [] for t in expansion}
+    for asset, team_index in zip(donated, order, strict=False):
+        team = expansion[team_index]
+        by_expansion[team.roster_id].append(asset)
+
+    return ProtectionDonation(
+        pick_value=pick_value,
+        pick_round=pick_round,
+        pick_season=pick_season,
+        pick_reference_value=pick_reference,
+        n_existing_teams=n_existing,
+        by_expansion_team=by_expansion,
+        by_existing_team=by_existing,
+    )
+
+
+def apply_protection_gap_donation(
+    outcome: ScenarioOutcome,
+    *,
+    draft_order: DraftOrder | None = None,
+    min_pick_season: int | None = None,
+) -> ProtectionDonation:
+    """:func:`protection_gap_donation`, applied to ``outcome`` in place.
+
+    Adds the donated-pick assets onto ``outcome.after_expansion[*].picks`` (so
+    every extras chart/frame picks them up through :attr:`TeamValuation.picks`
+    without further wiring) and onto ``outcome.draft.gap_donations`` (so
+    :meth:`DraftResult.losses_by_team` — and therefore :func:`losses_frame` —
+    counts them against the existing teams that owe them). Call once per
+    outcome; calling twice would donate the gap twice, both in the extras
+    expansion teams show and in what existing teams are charged for.
+    """
+    donation = protection_gap_donation(
+        outcome, draft_order=draft_order, min_pick_season=min_pick_season
+    )
+    for team in outcome.after_expansion:
+        team.picks.extend(donation.by_expansion_team.get(team.roster_id, []))
+    outcome.draft.gap_donations = {
+        team.roster_id: [donation.by_existing_team[team.roster_id]]
+        for team in outcome.after_existing
+        if team.roster_id in donation.by_existing_team
+    }
+    return donation
+
+
+def _nearest_pick_round(
+    existing: Sequence[TeamValuation], target_value: float, min_season: int | None
+) -> tuple[int | None, int | None, float | None]:
+    """Which (season, round) in the league's own pick market prices closest to
+    ``target_value``, for a readable label — not used for the actual value.
+
+    Restricted to ``min_season`` or later when any such picks exist, so "about
+    a 3rd" names a season that is not already thick with trades; falls back to
+    every season held if that restriction leaves nothing (a team with no
+    future picks that far out, say).
+    """
+    by_round: dict[tuple[int, int], list[float]] = defaultdict(list)
+    for team in existing:
+        for pick in team.picks:
+            if pick.pick_id is not None:
+                by_round[pick.pick_id.season, pick.pick_id.round].append(pick.value)
+
+    if not by_round:
+        return None, None, None
+
+    eligible = {
+        k: v for k, v in by_round.items() if min_season is None or k[0] >= min_season
+    }
+    pool = eligible or by_round
+    round_avgs = {key: fmean(values) for key, values in pool.items()}
+    best = min(round_avgs, key=lambda key: abs(round_avgs[key] - target_value))
+    best_season, best_round = best
+    return best_round, best_season, round_avgs[best]
+
+
+def _slot_labels(slots: Sequence[str]) -> list[str]:
+    """Slot names, numbered only where the lineup has more than one.
+
+    ``QB`` stays ``QB``; two running back slots become ``RB 1`` and ``RB 2``,
+    so the rows are unique without numbering slots that never repeat.
+    """
+    totals = Counter(slots)
+    seen: Counter[str] = Counter()
+    labels = []
+    for slot in slots:
+        if totals[slot] == 1:
+            labels.append(slot)
+            continue
+        seen[slot] += 1
+        labels.append(f"{slot} {seen[slot]}")
+    return labels
+
+
+def lineup_frame(teams: Sequence[TeamValuation]) -> pd.DataFrame:
+    """Who each team starts, slots down the rows and teams across the columns.
+
+    Names only. Every other frame here carries the values; repeating them
+    inside the lineup would bury the one thing this view is for.
+    """
+    if not teams:
+        return pd.DataFrame()
+
+    frame = pd.DataFrame(
+        {
+            team.team_name: [
+                asset.name if asset is not None else "—"
+                for _, asset in team.lineup.slots
+            ]
+            for team in teams
+        },
+        index=_slot_labels([slot for slot, _ in teams[0].lineup.slots]),
+    )
+    frame.index.name = "slot"
+    return frame
+
+
+def expansion_lineup_frame(
+    outcome: ScenarioOutcome, *, drafted_only: bool = True
+) -> pd.DataFrame:
+    """Who each expansion team starts, one column per team.
+
+    Rows are the league's starting slots in lineup order, so the new teams read
+    side by side position by position — the answer to "what does this rule
+    actually leave them with", which a value total never quite gives.
+
+    ``drafted_only`` (the default) builds the lineup from the draft alone,
+    before free agency. That is what isolates the *rule*: free agency is open
+    to everyone and identical whichever exposure rule the league picks, so a
+    waiver-wire receiver sliding into a starting slot flatters the draft for
+    something the draft did not do. Set it False to see the lineup the team
+    would actually field on opening day, free agents included.
+    """
+    teams = (
+        value_teams(outcome.draft.expansion_rosters, outcome.settings)
+        if drafted_only
+        else outcome.after_expansion
+    )
+    return lineup_frame(teams)
 
 
 def scenario_summary(outcome: ScenarioOutcome) -> dict[str, object]:

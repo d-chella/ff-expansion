@@ -18,10 +18,17 @@ from .league import (
     te_premium_multiplier,
 )
 from .models import Asset, LeagueSettings, TeamRoster
+from .phased import (
+    DEFAULT_POSITION_PROTECTIONS,
+    Phase,
+    PhasedDraftResult,
+    simulate_phased_draft,
+)
 from .scenarios import (
     ExposurePlan,
     ExposureScenario,
     ExposureStrategy,
+    PositionalProtectStrategy,
     ScenarioContext,
     build_exposure_plan,
 )
@@ -243,10 +250,17 @@ class ExpansionAnalysis:
         roster_target: RosterTarget | None = None,
         draft_order: DraftOrder | None = None,
         max_losses_per_team: int | None = ...,  # type: ignore[assignment]
+        draft_position_limits: Mapping[str, int] | None = None,
         run_free_agents: bool = True,
         name: str | None = None,
     ) -> ScenarioOutcome:
-        """Build the exposure plan, run the draft, then free agency."""
+        """Build the exposure plan, run the draft, then free agency.
+
+        ``draft_position_limits`` caps how many players at a position an
+        expansion team drafts — see
+        :func:`~ff_expansion.draft.simulate_expansion_draft`. It applies to the
+        draft only; free agency keeps its own, separate caps.
+        """
         if max_losses_per_team is ...:
             max_losses_per_team = self.config.max_losses_per_team
 
@@ -259,6 +273,7 @@ class ExpansionAnalysis:
             roster_target=roster_target or self.config.roster_target,
             draft_order=draft_order or self.config.draft_order,
             max_losses_per_team=max_losses_per_team,
+            position_limits=draft_position_limits,
         )
 
         if run_free_agents:
@@ -289,6 +304,76 @@ class ExpansionAnalysis:
             after_expansion=value_teams(expansion_rosters, self.settings),
             settings=self.settings,
         )
+
+    def run_phased(
+        self,
+        *,
+        phases: Sequence[Phase],
+        position_protections: Mapping[str, int] = DEFAULT_POSITION_PROTECTIONS,
+        run_free_agents: bool = True,
+        name: str | None = None,
+    ) -> tuple[ScenarioOutcome, PhasedDraftResult]:
+        """Run the phased protect-and-draft mechanic, then free agency.
+
+        Unlike :meth:`run`, protection here is not a single up-front exposure
+        plan — existing teams protect again between draft rounds, reacting to
+        what has already gone (see
+        :func:`~ff_expansion.phased.simulate_phased_draft`). The
+        :class:`~ff_expansion.scenarios.ExposurePlan` built here is only the
+        *initial* protection, using the same
+        :class:`~ff_expansion.scenarios.PositionalProtectStrategy` the phased
+        draft uses internally, so ``outcome.plan`` still reads correctly for
+        the reporting paths that expect one — the fuller story, including
+        every mid-draft protection round, lives in the returned
+        :class:`~ff_expansion.phased.PhasedDraftResult`.
+
+        Returns the usual :class:`ScenarioOutcome` (so every existing frame
+        and chart works unchanged) alongside the
+        :class:`~ff_expansion.phased.PhasedDraftResult`, whose phase history
+        the notebook can present separately.
+        """
+        strategy = PositionalProtectStrategy(position_protections=position_protections)
+        plan = build_exposure_plan(strategy, self.snapshot.valuations, self.context)
+
+        phased = simulate_phased_draft(
+            self.snapshot.valuations,
+            self.snapshot.rosters,
+            self.settings,
+            new_teams=self.config.new_teams,
+            phases=phases,
+            position_protections=position_protections,
+        )
+        draft = phased.draft
+
+        if run_free_agents:
+            fa = run_free_agency(
+                draft,
+                self.snapshot.free_agents,
+                self.settings,
+                draft_order=self.config.draft_order,
+            )
+            existing_rosters = fa.existing_rosters
+            expansion_rosters = fa.expansion_rosters
+        else:
+            fa = FreeAgencyResult(
+                expansion_rosters=draft.expansion_rosters,
+                existing_rosters=draft.remaining_rosters,
+                remaining_pool=list(self.snapshot.free_agents),
+            )
+            existing_rosters = draft.remaining_rosters
+            expansion_rosters = draft.expansion_rosters
+
+        outcome = ScenarioOutcome(
+            name=name or strategy.name,
+            plan=plan,
+            draft=draft,
+            free_agency=fa,
+            before=self.snapshot.valuations,
+            after_existing=value_teams(existing_rosters, self.settings),
+            after_expansion=value_teams(expansion_rosters, self.settings),
+            settings=self.settings,
+        )
+        return outcome, phased
 
     def run_all(
         self, strategies: Mapping[str, ExposureStrategy], **kwargs: object

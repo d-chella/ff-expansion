@@ -39,6 +39,14 @@ from .nomination import (
     select_to_target,
     select_two_pools,
 )
+from .phased import (
+    DEFAULT_POSITION_PROTECTIONS,
+    DraftRound,
+    Phase,
+    PhasedDraftResult,
+    ProtectionRound,
+    simulate_phased_draft,
+)
 from .pipeline import (
     ExpansionAnalysis,
     LeagueSnapshot,
@@ -58,6 +66,7 @@ from .scenarios import (
     NominatePerPositionStrategy,
     NominateValueStrategy,
     PickDonationTopUp,
+    PositionalProtectStrategy,
     ProtectStrategy,
     ScenarioContext,
     TeamExposure,
@@ -71,6 +80,7 @@ from .valuation import ValueBook, build_value_book, free_agent_pool, normalize_r
 
 __all__ = [
     "DEFAULT_DISCOUNT_PCT",
+    "DEFAULT_POSITION_PROTECTIONS",
     "STANDARD_EXPOSURES",
     "STANDARD_SCENARIOS",
     "Asset",
@@ -81,6 +91,7 @@ __all__ = [
     "DraftOrder",
     "DraftPickId",
     "DraftResult",
+    "DraftRound",
     "DraftSelection",
     "ExpansionAnalysis",
     "ExpansionConfig",
@@ -96,8 +107,12 @@ __all__ = [
     "NominateCountStrategy",
     "NominatePerPositionStrategy",
     "NominateValueStrategy",
+    "Phase",
+    "PhasedDraftResult",
     "PickDonationTopUp",
+    "PositionalProtectStrategy",
     "ProtectStrategy",
+    "ProtectionRound",
     "RosterTarget",
     "ScenarioContext",
     "ScenarioOutcome",
@@ -129,6 +144,7 @@ __all__ = [
     "select_to_target",
     "select_two_pools",
     "simulate_expansion_draft",
+    "simulate_phased_draft",
     "sweep_roster_targets",
     "value_team",
     "value_teams",

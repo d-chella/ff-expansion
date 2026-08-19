@@ -21,6 +21,7 @@ from ff_expansion.freeagency import (
 )
 from ff_expansion.models import Asset, AssetGroup, AssetKind, LeagueSettings
 from ff_expansion.plotting import (
+    LIGHT,
     plot_bench_tier_comparison,
     plot_free_agent_bench_comparison,
 )
@@ -361,6 +362,21 @@ def bench_tier_df(analysis):
     return free_agent_bench_tier_frame(fa, analysis.snapshot.valuations)
 
 
+def _accent_bars(ax, theme) -> int:
+    """How many bars carry the accent hue rather than the de-emphasis gray.
+
+    Anonymized charts rank every bar in one sequence, so the free-agency row is
+    only distinguishable by colour — this is how a test asserts it is there.
+    """
+    accent = matplotlib.colors.to_rgba(theme.series[0])
+    return sum(
+        1
+        for container in ax.containers
+        for bar in container
+        if bar.get_facecolor() == accent
+    )
+
+
 def test_plot_free_agent_bench_comparison_renders(bench_df):
     ax = plot_free_agent_bench_comparison(bench_df)
     assert ax.figure is not None
@@ -374,8 +390,11 @@ def test_plot_free_agent_bench_comparison_anonymize_hides_real_names(
     texts = [t.get_text() for t in ax.get_xticklabels() if t.get_text()]
     assert texts
     assert not any(name in t for t in texts for name in real_names)
-    assert any(t.startswith("Expansion") for t in texts)
-    assert any(t.startswith("Current") for t in texts)
+    # One ranking over every bar, so the label says nothing about whether a bar
+    # is the free-agent build or a real bench -- only the colour does.
+    assert texts == [f"Rank {i + 1}" for i in range(len(texts))]
+    n_free_agent_rows = int((bench_df["source"] == "free_agency").sum())
+    assert _accent_bars(ax, LIGHT) == n_free_agent_rows
 
 
 def test_plot_bench_tier_comparison_renders(bench_tier_df):
@@ -395,10 +414,13 @@ def test_plot_bench_tier_comparison_anonymize_hides_real_names(analysis, bench_t
 def test_plot_bench_tier_comparison_free_agent_row_appears_in_every_panel(
     bench_tier_df,
 ):
+    n_free_agent_rows = int((bench_tier_df["source"] == "free_agency").sum())
+    assert n_free_agent_rows
     axes = plot_bench_tier_comparison(bench_tier_df, anonymize=True)
     for ax in axes:
-        texts = [t.get_text() for t in ax.get_xticklabels() if t.get_text()]
-        assert any(t.startswith("Expansion") for t in texts)
+        # Anonymized labels rank every bar together, so the free-agent rows are
+        # identifiable by their accent hue rather than by their labels.
+        assert _accent_bars(ax, LIGHT) == n_free_agent_rows
 
 
 # --------------------------------------------------------------------------

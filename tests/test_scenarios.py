@@ -480,6 +480,50 @@ def test_the_development_slot_lowers_the_average_nomination(analysis):
         assert five.exposed_value / 5 < four.exposed_value / 4
 
 
+def _development_assets(plan, settings):
+    """The development nomination from each team, if it made one."""
+    return [a for e in plan.by_team.values() for a in e.development]
+
+
+def test_development_min_value_holds_the_slot_to_a_real_asset(analysis):
+    """Without a floor the slot can be satisfied by whatever is cheapest, which
+    meets the count while handing over nothing worth having."""
+    settings = analysis.settings
+    unfloored = _development_assets(
+        _per_position(analysis, value_ceiling=None), settings
+    )
+    floored = _development_assets(
+        _per_position(analysis, value_ceiling=None, development_min_value=1_400),
+        settings,
+    )
+    assert unfloored, "expected a development asset to compare against"
+    assert min(a.value for a in unfloored) < 1_400, "fixture no longer exercises this"
+    assert all(a.value >= 1_400 for a in floored)
+
+
+def test_development_floor_is_hard_not_a_preference(analysis):
+    """Unlike the value ceiling, which bends so a thin roster can still meet
+    its count, nothing below the floor is added back: a team with nothing that
+    good offers no development asset at all."""
+    plan = _per_position(analysis, value_ceiling=None, development_min_value=10_000_000)
+    assert _development_assets(plan, analysis.settings) == []
+    # The positional nominations still happen; only the fifth slot goes empty.
+    for team in analysis.snapshot.valuations:
+        assert len(plan.by_team[team.roster_id].exposed) == 4
+
+
+def test_no_development_floor_leaves_the_slot_as_it_was(analysis):
+    settings = analysis.settings
+    baseline = _development_assets(
+        _per_position(analysis, value_ceiling=None), settings
+    )
+    explicit = _development_assets(
+        _per_position(analysis, value_ceiling=None, development_min_value=None),
+        settings,
+    )
+    assert [a.asset_id for a in baseline] == [a.asset_id for a in explicit]
+
+
 def test_the_development_slot_can_be_restricted_to_other_seasons(analysis):
     plan = _per_position(analysis, value_ceiling=None, development_pick_seasons=(2028,))
     picks = [a for e in plan.by_team.values() for a in e.exposed if a.pick_id]

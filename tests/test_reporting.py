@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 import pytest
 
-from ff_expansion.config import RosterTarget
+from ff_expansion.config import DraftOrder, RosterTarget
 from ff_expansion.draft import DraftResult
 from ff_expansion.freeagency import FreeAgencyResult
-from ff_expansion.models import Asset, AssetGroup, AssetKind
+from ff_expansion.models import Asset, AssetGroup, AssetKind, DraftPickId
 from ff_expansion.pipeline import ScenarioOutcome
 from ff_expansion.reporting import (
+    apply_protection_gap_donation,
     expansion_gap,
     expansion_gap_frame,
     free_agent_value_frame,
+    losses_frame,
+    protection_gap_donation,
     scenario_summary,
     team_value_frame,
 )
@@ -40,7 +45,12 @@ def _asset(name: str, position: str, value: float) -> Asset:
 
 
 def _team(
-    roster_id: int, name: str, *, starter_value: float, bench_value: float
+    roster_id: int,
+    name: str,
+    *,
+    starter_value: float,
+    bench_value: float,
+    picks: list[Asset] | None = None,
 ) -> TeamValuation:
     """A TeamValuation with exact starter/bench values and nothing else."""
     starter = _asset(f"{name}-starter", "QB", starter_value)
@@ -50,6 +60,22 @@ def _team(
         team_name=name,
         lineup=Lineup(slots=[("QB", starter)], bench=[bench]),
         normalized_players=[starter, bench],
+        picks=picks or [],
+    )
+
+
+def _pick(season: int, round_: int, roster_id: int, value: float) -> Asset:
+    """A valued future-pick Asset, the shape ``TeamValuation.picks`` holds."""
+    pick_id = DraftPickId(season=season, round=round_, original_roster_id=roster_id)
+    return Asset(
+        asset_id=pick_id.key,
+        name=pick_id.label(),
+        kind=AssetKind.PICK,
+        group=AssetGroup.PICK,
+        position="PICK",
+        value=value,
+        roster_id=roster_id,
+        pick_id=pick_id,
     )
 
 
@@ -149,6 +175,39 @@ def test_gaps_are_floored_at_zero_and_total_gap_sums_the_rows(settings):
     assert gap.total_gap == pytest.approx(7_000)
     assert gap.total_starter_gap == pytest.approx(4_000)
     assert gap.total_bench_gap == pytest.approx(3_000)
+
+
+def test_by_team_reports_value_as_a_percentage_of_the_weakest_existing_team(settings):
+    existing = [_team(1, "Existing", starter_value=10_000, bench_value=4_000)]
+    expansion = [
+        _team(101, "Below benchmark", starter_value=6_000, bench_value=1_000),
+        _team(102, "Above benchmark", starter_value=12_000, bench_value=9_000),
+    ]
+    gap = expansion_gap(_outcome(existing, expansion, settings))
+
+    by_name = gap.by_team.set_index("team_name")
+    assert by_name.loc["Below benchmark", "starter_pct_of_weakest"] == pytest.approx(60)
+    assert by_name.loc["Above benchmark", "starter_pct_of_weakest"] == pytest.approx(
+        120
+    )
+    # total_value = starter_value + bench_value here; benchmark_total is the
+    # same lone existing team's total (14,000).
+    assert by_name.loc["Below benchmark", "total_pct_of_weakest"] == pytest.approx(
+        7_000 / 14_000 * 100
+    )
+    assert by_name.loc["Above benchmark", "total_pct_of_weakest"] == pytest.approx(
+        21_000 / 14_000 * 100
+    )
+
+
+def test_percentage_is_zero_rather_than_dividing_by_zero_with_no_existing_teams(
+    settings,
+):
+    expansion = [_team(101, "Expansion A", starter_value=6_000, bench_value=1_000)]
+    gap = expansion_gap(_outcome([], expansion, settings))
+    row = gap.by_team.iloc[0]
+    assert row["starter_pct_of_weakest"] == 0.0
+    assert row["total_pct_of_weakest"] == 0.0
 
 
 def test_expansion_team_at_or_above_benchmark_contributes_no_gap(settings):
@@ -462,3 +521,442 @@ def test_development_assets_are_kept_out_of_the_players_lost_count(analysis):
         df["n_players_lost"] + df["n_picks_lost"] + df["n_development_lost"]
         == df["n_lost"]
     ).all()
+
+
+# --------------------------------------------------------------------------
+# protection_gap_donation() / apply_protection_gap_donation()
+# --------------------------------------------------------------------------
+
+
+def test_donation_prices_the_gap_evenly_across_existing_teams(settings):
+    # Weakest existing starter is 10,000; two expansion teams sit under it by
+    # 4,000 and 2,000 -> total_starter_gap = 6,000 over 2 existing teams.
+    existing = [
+        _team(1, "A", starter_value=10_000, bench_value=0),
+        _team(2, "B", starter_value=12_000, bench_value=0),
+    ]
+    expansion = [
+        _team(101, "Expansion A", starter_value=6_000, bench_value=0),
+        _team(102, "Expansion B", starter_value=8_000, bench_value=0),
+    ]
+    outcome = _outcome(existing, expansion, settings)
+
+    donation = protection_gap_donation(outcome)
+    assert donation.pick_value == pytest.approx(3_000)  # 6,000 / 2
+    assert donation.n_existing_teams == 2
+    assert donation.total_value == pytest.approx(6_000)
+    assert set(donation.by_existing_team) == {1, 2}
+    assert all(
+        a.value == pytest.approx(3_000) for a in donation.by_existing_team.values()
+    )
+
+
+def test_protection_gap_donation_is_pure(settings):
+    """Computing the preview must not touch the outcome it was computed from."""
+    existing = [_team(1, "A", starter_value=10_000, bench_value=0)]
+    expansion = [_team(101, "Expansion A", starter_value=4_000, bench_value=0)]
+    outcome = _outcome(existing, expansion, settings)
+
+    before_picks = [list(t.picks) for t in outcome.after_expansion]
+    protection_gap_donation(outcome)
+    protection_gap_donation(outcome)
+    after_picks = [list(t.picks) for t in outcome.after_expansion]
+
+    assert before_picks == after_picks == [[]]
+    assert outcome.draft.gap_donations == {}
+
+
+def test_apply_adds_extras_to_expansion_teams_and_charges_existing_teams(settings):
+    existing = [
+        _team(1, "A", starter_value=10_000, bench_value=1_000),
+        _team(2, "B", starter_value=10_000, bench_value=1_000),
+    ]
+    expansion = [
+        _team(101, "Expansion A", starter_value=6_000, bench_value=500),
+        _team(102, "Expansion B", starter_value=6_000, bench_value=500),
+    ]
+    outcome = _outcome(existing, expansion, settings)
+
+    starter_before = {t.roster_id: t.starter_value for t in outcome.after_expansion}
+    total_before = {t.roster_id: t.total_value for t in outcome.after_expansion}
+
+    donation = apply_protection_gap_donation(outcome)
+    assert donation.total_value > 0
+
+    # Starter/bench/total value is untouched -- picks never enter those sums,
+    # so applying the donation cannot circularly change the gap it priced.
+    for team in outcome.after_expansion:
+        assert team.starter_value == pytest.approx(starter_before[team.roster_id])
+        assert team.total_value == pytest.approx(total_before[team.roster_id])
+
+    # But the extras/pick value did grow, by exactly the donated total.
+    total_extra = sum(t.extra_value for t in outcome.after_expansion)
+    assert total_extra == pytest.approx(donation.total_value)
+
+    # And each existing team is now charged for the pick it owes.
+    losses = outcome.draft.losses_by_team()
+    assert set(losses) == {1, 2}
+    for team in existing:
+        lost_ids = {a.asset_id for a in losses[team.roster_id]}
+        assert donation.by_existing_team[team.roster_id].asset_id in lost_ids
+
+
+def test_losses_frame_counts_the_donation_against_the_donating_team(settings):
+    existing = [
+        _team(1, "A", starter_value=10_000, bench_value=0),
+        _team(2, "B", starter_value=10_000, bench_value=0),
+    ]
+    expansion = [_team(101, "Expansion A", starter_value=4_000, bench_value=0)]
+    outcome = _outcome(existing, expansion, settings)
+
+    donation = apply_protection_gap_donation(outcome)
+    df = losses_frame(outcome).set_index("team_name")
+
+    for row in ("A", "B"):
+        assert df.loc[row, "value_lost"] == pytest.approx(donation.pick_value)
+
+
+def test_no_donation_when_expansion_teams_already_clear_the_starter_floor(settings):
+    existing = [_team(1, "A", starter_value=10_000, bench_value=0)]
+    expansion = [_team(101, "Expansion A", starter_value=12_000, bench_value=0)]
+    outcome = _outcome(existing, expansion, settings)
+
+    donation = apply_protection_gap_donation(outcome)
+    assert donation.pick_value == 0.0
+    assert donation.total_value == 0.0
+    assert donation.by_existing_team == {}
+    assert donation.by_expansion_team == {}
+    assert outcome.after_expansion[0].picks == []
+    assert outcome.draft.gap_donations == {}
+
+
+def test_donation_is_split_across_expansion_teams_in_draft_order(settings):
+    existing = [
+        _team(i, f"Team {i}", starter_value=10_000, bench_value=0) for i in range(1, 5)
+    ]
+    expansion = [
+        _team(101, "Expansion A", starter_value=2_000, bench_value=0),
+        _team(102, "Expansion B", starter_value=2_000, bench_value=0),
+    ]
+    outcome = _outcome(existing, expansion, settings)
+
+    donation = apply_protection_gap_donation(outcome, draft_order=DraftOrder())
+    counts = {rid: len(assets) for rid, assets in donation.by_expansion_team.items()}
+    # 4 existing teams' picks over 2 expansion teams -> 2 apiece.
+    assert counts == {101: 2, 102: 2}
+    assert len(outcome.after_expansion[0].picks) == 2
+    assert len(outcome.after_expansion[1].picks) == 2
+
+
+def test_the_nearest_pick_label_is_drawn_from_next_seasons_real_picks(settings):
+    """Sanity check on the label: it should name a round genuinely near the
+    ask, from the season a team could actually offer one from."""
+    existing = [
+        _team(
+            1,
+            "A",
+            starter_value=10_000,
+            bench_value=0,
+            picks=[
+                _pick(2026, 1, 1, 5_000),  # this season -- should be ignored
+                _pick(2027, 1, 1, 3_000),
+                _pick(2027, 2, 1, 1_000),
+            ],
+        ),
+    ]
+    expansion = [_team(101, "Expansion A", starter_value=9_100, bench_value=0)]
+    outcome = _outcome(existing, expansion, settings)
+
+    donation = protection_gap_donation(outcome)
+    assert donation.pick_value == pytest.approx(900)
+    # Nearest of the 2027 rounds (3,000 / 1,000) to 900 is the 2nd.
+    assert donation.pick_season == 2027
+    assert donation.pick_round == 2
+    assert "2027" in donation.label
+
+
+def test_label_says_how_many_picks_when_the_ask_outgrows_the_nearest_one(settings):
+    """The nearest round can still be nowhere near the ask.
+
+    When the gap is worth more than any pick a team holds, the closest pick is
+    the richest one and naming it alone reads as though that pick is worth the
+    whole donation — which is how a reader ends up checking a 1st against
+    fantasycalc and finding it worth a fraction of the figure quoted.
+    """
+    existing = [
+        _team(
+            1,
+            "A",
+            starter_value=10_000,
+            bench_value=0,
+            picks=[_pick(2027, 1, 1, 1_000), _pick(2027, 2, 1, 400)],
+        ),
+    ]
+    # A 2,500 gap against a 1,000 first: the ask is 2.5 first-round picks.
+    expansion = [_team(101, "Expansion A", starter_value=7_500, bench_value=0)]
+    outcome = _outcome(existing, expansion, settings)
+
+    donation = protection_gap_donation(outcome)
+    assert donation.pick_value == pytest.approx(2_500)
+    assert donation.pick_reference_value == pytest.approx(1_000)
+    assert donation.label == "~2.5 x 2027 1st"
+    # The donation figure must never read as the named pick's own price.
+    assert "2,500 in value" in donation.describe()
+
+
+def test_label_names_the_pick_alone_when_the_ask_is_about_one_pick(settings):
+    """Within rounding of a single pick, the multiple is noise."""
+    existing = [
+        _team(
+            1,
+            "A",
+            starter_value=10_000,
+            bench_value=0,
+            picks=[_pick(2027, 1, 1, 1_000), _pick(2027, 2, 1, 400)],
+        ),
+    ]
+    expansion = [_team(101, "Expansion A", starter_value=9_020, bench_value=0)]
+    outcome = _outcome(existing, expansion, settings)
+
+    donation = protection_gap_donation(outcome)
+    assert donation.pick_value == pytest.approx(980)
+    assert donation.label == "~2027 1st"
+
+
+def test_min_pick_season_restricts_the_label_to_that_season_or_later(settings):
+    """2028 is the first year nobody has already traded a pick away in, so the
+    protect scenarios price the label off 2028+ only -- unlike the nomination
+    rules' development slot, where a team offers a pick of its own choosing and
+    any year is fair game."""
+    existing = [
+        _team(
+            1,
+            "A",
+            starter_value=10_000,
+            bench_value=0,
+            picks=[
+                _pick(2027, 1, 1, 5_000),  # closer to the target, but too soon
+                _pick(2028, 1, 1, 2_000),
+                _pick(2028, 2, 1, 1_000),
+                _pick(2029, 1, 1, 1_850),
+            ],
+        ),
+    ]
+    expansion = [_team(101, "Expansion A", starter_value=8_100, bench_value=0)]
+    outcome = _outcome(existing, expansion, settings)
+
+    donation = protection_gap_donation(outcome, min_pick_season=2028)
+    assert donation.pick_value == pytest.approx(1_900)
+    # 2027's 1st (5,000) is nearer in isolation but excluded by the floor;
+    # among 2028+ rounds (2,000 / 1,000 / 1,850) the closest is 2029's 1st.
+    assert donation.pick_season == 2029
+    assert donation.pick_round == 1
+    assert donation.pick_season >= 2028
+
+
+def test_min_pick_season_spans_every_later_season_not_just_one(settings):
+    existing = [
+        _team(
+            1,
+            "A",
+            starter_value=10_000,
+            bench_value=0,
+            picks=[_pick(2028, 3, 1, 500), _pick(2030, 1, 1, 2_000)],
+        ),
+    ]
+    expansion = [_team(101, "Expansion A", starter_value=8_500, bench_value=0)]
+    outcome = _outcome(existing, expansion, settings)
+
+    donation = protection_gap_donation(outcome, min_pick_season=2028)
+    assert donation.pick_value == pytest.approx(1_500)
+    # Both 2028 and 2030 are eligible ("2028 or later"); 2030's 1st (2,000) is
+    # nearer to 1,500 than 2028's 3rd (500).
+    assert donation.pick_season == 2030
+    assert donation.pick_round == 1
+
+
+def test_min_pick_season_falls_back_when_nothing_qualifies(settings):
+    """A team with no picks that far out still gets a label, from what it has."""
+    existing = [
+        _team(
+            1,
+            "A",
+            starter_value=10_000,
+            bench_value=0,
+            picks=[_pick(2026, 1, 1, 3_000)],
+        ),
+    ]
+    expansion = [_team(101, "Expansion A", starter_value=7_000, bench_value=0)]
+    outcome = _outcome(existing, expansion, settings)
+
+    donation = protection_gap_donation(outcome, min_pick_season=2028)
+    assert donation.pick_value == pytest.approx(3_000)
+    assert donation.pick_season == 2026
+    assert donation.pick_round == 1
+
+
+# ---------------------------------------------------------------------------
+# expansion_lineup_frame: who the new teams actually end up starting.
+
+
+def test_lineup_frame_is_slots_by_team(analysis):
+    from ff_expansion.reporting import expansion_lineup_frame
+
+    outcome = analysis.run(
+        ProtectStrategy(protect_starters=True), roster_target=RosterTarget.starters()
+    )
+    frame = expansion_lineup_frame(outcome)
+
+    assert list(frame.columns) == [v.team_name for v in outcome.after_expansion]
+    assert len(frame.index) == analysis.settings.starter_count
+    assert frame.index.name == "slot"
+
+
+def test_lineup_frame_numbers_only_repeated_slots(analysis):
+    """A lineup with one QB and two RB slots reads QB / RB 1 / RB 2 -- numbering
+    a slot that never repeats is noise."""
+    from ff_expansion.reporting import expansion_lineup_frame
+
+    outcome = analysis.run(
+        ProtectStrategy(protect_starters=True), roster_target=RosterTarget.starters()
+    )
+    labels = list(expansion_lineup_frame(outcome).index)
+
+    assert len(labels) == len(set(labels)), "slot labels must be unique"
+    counts = Counter(analysis.settings.starter_slots)
+    for slot, total in counts.items():
+        if total == 1:
+            assert slot in labels
+        else:
+            assert f"{slot} 1" in labels and f"{slot} {total}" in labels
+
+
+def test_lineup_frame_carries_names_not_values(analysis):
+    """The one view that is deliberately value-free."""
+    from ff_expansion.reporting import expansion_lineup_frame
+
+    outcome = analysis.run(
+        ProtectStrategy(protect_starters=True), roster_target=RosterTarget.starters()
+    )
+    frame = expansion_lineup_frame(outcome)
+    names = {
+        asset.name for team in outcome.after_expansion for asset in team.lineup.starters
+    }
+    for column in frame.columns:
+        for cell in frame[column]:
+            assert isinstance(cell, str)
+            assert cell in names or cell == "—"
+
+
+# ---------------------------------------------------------------------------
+# equivalent_pick: pricing a value in one season's picks.
+
+
+def test_equivalent_pick_names_the_closest_round_in_that_season(settings):
+    existing = [
+        _team(
+            1,
+            "A",
+            starter_value=10_000,
+            bench_value=0,
+            picks=[
+                _pick(2027, 1, 1, 3_000),
+                _pick(2027, 2, 1, 1_000),
+                _pick(2028, 1, 1, 2_000),
+                _pick(2028, 2, 1, 800),
+            ],
+        )
+    ]
+    from ff_expansion.reporting import equivalent_pick
+
+    # Same target priced against two different seasons' markets.
+    assert equivalent_pick(existing, 950, season=2027).pick_round == 2
+    assert equivalent_pick(existing, 950, season=2028).pick_round == 2
+    assert equivalent_pick(existing, 2_100, season=2027).pick_round == 1
+    assert equivalent_pick(existing, 2_100, season=2028).pick_round == 1
+
+
+def test_equivalent_pick_label_states_the_multiple_when_it_outgrows_one_pick(settings):
+    existing = [
+        _team(
+            1,
+            "A",
+            starter_value=10_000,
+            bench_value=0,
+            picks=[_pick(2027, 1, 1, 1_000), _pick(2027, 2, 1, 400)],
+        )
+    ]
+    from ff_expansion.reporting import equivalent_pick
+
+    near = equivalent_pick(existing, 1_020, season=2027)
+    assert near.label == "~2027 1st"
+    assert near.multiple == pytest.approx(1.02)
+
+    over = equivalent_pick(existing, 2_500, season=2027)
+    assert over.pick_round == 1
+    assert over.label == "~2.5 x 2027 1st"
+
+
+def test_equivalent_pick_with_no_picks_that_season(settings):
+    existing = [
+        _team(
+            1,
+            "A",
+            starter_value=10_000,
+            bench_value=0,
+            picks=[_pick(2027, 1, 1, 1_000)],
+        )
+    ]
+    from ff_expansion.reporting import equivalent_pick
+
+    result = equivalent_pick(existing, 1_000, season=2031)
+    assert result.pick_round is None
+    assert result.multiple == 0.0
+    assert "in picks" in result.label
+
+
+def test_lineup_frame_shows_the_draft_not_free_agency(analysis):
+    """Free agency is open to everyone and identical whichever rule the league
+    picks, so a signing sliding into a starting slot would credit the draft for
+    something it did not do."""
+    from ff_expansion.reporting import expansion_lineup_frame
+
+    outcome = analysis.run(
+        ProtectStrategy(protect_starters=True), roster_target=RosterTarget.starters()
+    )
+    drafted_ids = {
+        a.asset_id
+        for roster in outcome.draft.expansion_rosters
+        for a in roster.assets
+        if a.is_player
+    }
+    drafted_names = {
+        a.name
+        for roster in outcome.draft.expansion_rosters
+        for a in roster.assets
+        if a.is_player
+    }
+    signed_only = {
+        a.name
+        for team in outcome.after_expansion
+        for a in team.players
+        if a.asset_id not in drafted_ids
+    }
+    assert signed_only, "fixture signs nobody; this test would prove nothing"
+
+    frame = expansion_lineup_frame(outcome)
+    cells = {cell for column in frame.columns for cell in frame[column]}
+    assert not (cells & signed_only)
+    assert cells <= drafted_names | {"—"}
+
+
+def test_lineup_frame_can_include_free_agents_on_request(analysis):
+    from ff_expansion.reporting import expansion_lineup_frame
+
+    outcome = analysis.run(
+        ProtectStrategy(protect_starters=True), roster_target=RosterTarget.starters()
+    )
+    opening_day = expansion_lineup_frame(outcome, drafted_only=False)
+    fielded = {a.name for team in outcome.after_expansion for a in team.lineup.starters}
+    cells = {cell for column in opening_day.columns for cell in opening_day[column]}
+    assert cells <= fielded | {"—"}

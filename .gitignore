@@ -16,3 +16,6 @@ figures/
 
 # Saved league snapshots (regenerate with notebooks/00_load_league.ipynb)
 data/
+
+# macOS folder metadata
+.DS_Store

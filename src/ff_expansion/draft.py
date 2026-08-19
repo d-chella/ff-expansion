@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from .config import DraftOrder, RosterTarget
@@ -20,6 +21,7 @@ from .teams import optimal_lineup
 __all__ = [
     "DEVELOPMENT_POOL",
     "FREE_AGENCY_POOL",
+    "GAP_DONATION_POOL",
     "LINEUP_POOL",
     "DraftResult",
     "DraftSelection",
@@ -36,6 +38,7 @@ DEFAULT_NEED_BONUS = 1.15
 LINEUP_POOL = 0
 DEVELOPMENT_POOL = 1
 FREE_AGENCY_POOL = 2
+GAP_DONATION_POOL = 3
 
 
 def expansion_roster_ids(existing: Sequence[int], count: int) -> list[int]:
@@ -90,6 +93,16 @@ class DraftResult:
     never count toward starter or bench value. They are still losses for the
     team that nominated them.
     """
+    gap_donations: dict[int, list[Asset]] = field(default_factory=dict)
+    """Synthetic top-up picks, keyed by receiving expansion roster id.
+
+    Populated after the fact by
+    :func:`~ff_expansion.reporting.apply_protection_gap_donation` for
+    protect-style scenarios: the average pick each existing team would owe to
+    close the post-draft starting-lineup gap. Not real picks anyone currently
+    holds — a hypothetical, priced from the gap itself — so they are tracked
+    separately from :attr:`donations` and never touch a real roster.
+    """
     target_roster_size: int = 0
     plan_name: str = ""
 
@@ -100,7 +113,7 @@ class DraftResult:
             if sel.from_roster_id is None:
                 continue
             losses.setdefault(sel.from_roster_id, []).append(sel.asset)
-        for source in (self.donations, self.development):
+        for source in (self.donations, self.development, self.gap_donations):
             for assets in source.values():
                 for asset in assets:
                     if asset.roster_id is not None:
@@ -161,6 +174,30 @@ def _can_still_fill_lineup(
     return True
 
 
+def _within_position_limits(
+    candidates: Sequence[Asset],
+    current_players: Sequence[Asset],
+    limits: Mapping[str, int],
+) -> list[Asset]:
+    """Candidates at a position the team has not already filled up on.
+
+    This models how a manager actually builds a lineup, not a rule of the
+    draft. Taking the best asset on the board will happily start three tight
+    ends in a lineup with a TE slot and two flexes, because a flex is
+    TE-eligible and the board does not care what the roster already looks
+    like; nobody drafts that way. Capping the position leaves the flexes to
+    backs and receivers, which is what a real team would do.
+
+    Positions absent from ``limits`` are uncapped.
+    """
+    taken = Counter(a.position for a in current_players)
+    return [
+        a
+        for a in candidates
+        if limits.get(a.position) is None or taken[a.position] < limits[a.position]
+    ]
+
+
 def simulate_expansion_draft(
     plan: ExposurePlan,
     rosters: Sequence[TeamRoster],
@@ -171,6 +208,7 @@ def simulate_expansion_draft(
     draft_order: DraftOrder | None = None,
     max_losses_per_team: int | None = None,
     need_bonus: float = DEFAULT_NEED_BONUS,
+    position_limits: Mapping[str, int] | None = None,
     team_names: Sequence[str] | None = None,
 ) -> DraftResult:
     """Run the expansion draft against an :class:`ExposurePlan`.
@@ -182,6 +220,12 @@ def simulate_expansion_draft(
     ``max_losses_per_team`` caps how many players any single existing team can
     lose; once a team hits the cap its remaining exposed players are pulled off
     the board. ``None`` means no cap.
+
+    ``position_limits`` caps how many players at a position one expansion team
+    will draft — ``{"TE": 1}`` stops a flex-eligible position being stacked
+    just because the board says so (see :func:`_within_position_limits`). The
+    cap is a preference, not a hard rule: if honouring it would leave nothing
+    to pick, it yields rather than stalling the draft.
     """
     roster_target = roster_target or RosterTarget.full()
     draft_order = draft_order or DraftOrder()
@@ -235,6 +279,11 @@ def simulate_expansion_draft(
             break
 
         current_players = [a for a in team.assets if a.is_player]
+        if position_limits:
+            candidates = (
+                _within_position_limits(candidates, current_players, position_limits)
+                or candidates
+            )
         picks_left = target_size - len(current_players)
         unfilled = optimal_lineup(current_players, settings).unfilled
         needed = set()
@@ -333,7 +382,17 @@ def _choose(
 def _distribute_donations(
     plan: ExposurePlan, expansion: Sequence[TeamRoster], draft_order: DraftOrder
 ) -> dict[int, list[Asset]]:
-    """Spread donated picks/taxi across the expansion teams, best-first snake."""
+    """Spread donated picks/taxi across the expansion teams, best-first snake.
+
+    Keeps each asset's original ``roster_id`` (the donating existing team) in
+    the returned dict, even though :meth:`TeamRoster.add` will stamp its own
+    copy with the receiving team's id when it lands on a roster — the asset
+    referenced here is a separate, frozen instance, and it is this one
+    :meth:`DraftResult.losses_by_team` reads to credit the right team. Rewriting
+    it to the receiver here (as an earlier version did) silently broke that
+    attribution: every donated asset counted as a loss for the team that
+    *received* it instead of the team that gave it up.
+    """
     donations = sorted(plan.donations(), key=lambda a: (-a.value, a.name))
     out: dict[int, list[Asset]] = {t.roster_id: [] for t in expansion}
     if not donations or not expansion:
@@ -344,7 +403,7 @@ def _distribute_donations(
     order = replace(draft_order, randomize_first_round=False).sequence(n, rounds)
     for asset, team_index in zip(donations, order, strict=False):
         team = expansion[team_index]
-        out[team.roster_id].append(asset.with_roster(team.roster_id))
+        out[team.roster_id].append(asset)
     return out
 
 

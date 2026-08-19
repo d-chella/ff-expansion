@@ -6,6 +6,7 @@ import re
 
 import matplotlib
 import pytest
+from PIL import Image
 
 matplotlib.use("Agg")
 
@@ -19,7 +20,7 @@ from ff_expansion.scenarios import STANDARD_EXPOSURES, ProtectStrategy
 
 THEMES: tuple[VizTheme, ...] = (LIGHT, DARK)
 
-_RANK_SUFFIX = re.compile(r"^(Current|Expansion) (\d+)$")
+_RANK_SUFFIX = re.compile(r"^Rank (\d+)$")
 
 
 @pytest.fixture
@@ -52,6 +53,17 @@ def _contains_any(haystacks: list[str], needles: set[str]) -> bool:
     return any(needle in text for text in haystacks for needle in needles)
 
 
+def _value_label_texts(ax) -> list[str]:
+    """Free-text artists drawn over the bars themselves, excluding the title
+    and subtitle -- those are always axes-relative (``transform=ax.transAxes``,
+    see ``_title``), value labels are always plotted in data coordinates."""
+    return [
+        t.get_text()
+        for t in ax.texts
+        if t.get_text() and t.get_transform() != ax.transAxes
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Renders in both themes without raising.
 
@@ -60,6 +72,67 @@ def _contains_any(haystacks: list[str], needles: set[str]) -> bool:
 def test_plot_team_values_renders(analysis, theme):
     ax = plotting.plot_team_values(analysis.snapshot.valuations, theme=theme)
     assert ax.figure is not None
+
+
+@pytest.mark.parametrize("theme", THEMES)
+def test_plot_league_landscape_renders(analysis, theme):
+    axes = plotting.plot_league_landscape(analysis.snapshot.valuations, theme=theme)
+    assert len(axes) == 3
+
+
+def test_plot_league_landscape_panels_rank_on_their_own_metric(analysis):
+    valuations = analysis.snapshot.valuations
+    axes = plotting.plot_league_landscape(valuations)
+    getters = (
+        lambda v: v.total_value,
+        lambda v: v.starter_value,
+        lambda v: v.bench_value,
+    )
+    for ax, getter in zip(axes, getters, strict=True):
+        names = [t.get_text() for t in ax.get_xticklabels()]
+        expected = [v.team_name for v in sorted(valuations, key=getter, reverse=True)]
+        assert names == expected
+
+
+def test_plot_league_landscape_draws_no_baseline_and_no_bar_labels(analysis):
+    """The one chart that stays unlabelled even when named: it is read as
+    shape, not as a table, so neither a reference rule nor per-bar values
+    belong on it."""
+    axes = plotting.plot_league_landscape(analysis.snapshot.valuations)
+    for ax in axes:
+        assert _value_label_texts(ax) == []
+        assert ax.get_legend() is None
+        assert list(ax.lines) == []
+
+
+def test_plot_league_landscape_colors_expansion_teams_apart(outcome):
+    """Given expansion teams, the chart splits them out by colour the way the
+    other post-expansion charts do."""
+    expansion_ids = {v.roster_id for v in outcome.after_expansion}
+    axes = plotting.plot_league_landscape(
+        outcome.after, expansion_roster_ids=expansion_ids
+    )
+    for ax in axes:
+        colors = {bar.get_facecolor() for bar in ax.containers[0]}
+        assert len(colors) == 2, "expansion and existing teams share a color"
+
+
+def test_plot_league_landscape_is_one_colour_without_expansion_teams(analysis):
+    """The pre-expansion case: nothing is the point yet, so nothing is
+    singled out."""
+    axes = plotting.plot_league_landscape(analysis.snapshot.valuations)
+    for ax in axes:
+        assert len({bar.get_facecolor() for bar in ax.containers[0]}) == 1
+
+
+def test_plot_league_landscape_anonymize_hides_real_names(analysis):
+    valuations = analysis.snapshot.valuations
+    real_names = _real_team_names(valuations)
+    axes = plotting.plot_league_landscape(valuations, anonymize=True)
+    for ax in axes:
+        labels = [t.get_text() for t in ax.get_xticklabels()]
+        assert not _contains_any(labels, real_names)
+        assert labels == [f"Rank {i + 1}" for i in range(len(valuations))]
 
 
 @pytest.mark.parametrize("theme", THEMES)
@@ -102,7 +175,7 @@ def test_plot_starter_bench_values_colors_expansion_teams_apart(outcome):
         assert len(colors) == 2, "expansion and existing teams share a color"
 
 
-def test_plot_starter_bench_values_anonymize_splits_the_two_groups(outcome):
+def test_plot_starter_bench_values_anonymize_ranks_every_team_together(outcome):
     expansion_ids = {v.roster_id for v in outcome.after_expansion}
     # The fixture's expansion teams are already called "Expansion N", so only
     # the existing teams' names are meaningful to check for here.
@@ -113,9 +186,9 @@ def test_plot_starter_bench_values_anonymize_splits_the_two_groups(outcome):
     for ax in axes:
         labels = [t.get_text() for t in ax.get_xticklabels()]
         assert not _contains_any(labels, real_names)
-        assert sum(1 for label in labels if label.startswith("Expansion")) == len(
-            expansion_ids
-        )
+        # One ranking across both groups: 1..N with nothing repeated, so the
+        # label alone never says which side of the expansion a bar is on.
+        assert labels == [f"Rank {i + 1}" for i in range(len(outcome.after))]
 
 
 @pytest.mark.parametrize("theme", THEMES)
@@ -212,28 +285,25 @@ def test_plot_team_values_bar_total_matches_full_value_when_they_differ(analysis
 # _anonymous_labels: the shared helper, tested directly.
 
 
-def test_anonymous_labels_ranks_within_group_highest_first():
-    # current: 500 (rank1), 400 (rank2) / expansion: 450 (rank1), 300 (rank2)
+def test_anonymous_labels_rank_the_whole_chart_highest_first():
     values = [500.0, 450.0, 400.0, 300.0]
-    is_expansion = [False, True, False, True]
-    result = plotting._anonymous_labels(values, is_expansion)
-    assert result.labels == ["Current 1", "Expansion 1", "Current 2", "Expansion 2"]
-    # order is ascending by value, ties aside: index of 300, 400, 450, 500
+    result = plotting._anonymous_labels(values)
+    assert result.labels == ["Rank 1", "Rank 2", "Rank 3", "Rank 4"]
     # Draw order is descending by value: the tallest bar is drawn leftmost.
     assert result.order == [0, 1, 2, 3]
 
 
-def test_anonymous_labels_all_current_when_no_expansion_flags():
+def test_anonymous_labels_rank_by_value_not_input_order():
     values = [10.0, 30.0, 20.0]
-    result = plotting._anonymous_labels(values, [False, False, False])
-    assert set(result.labels) == {"Current 1", "Current 2", "Current 3"}
+    result = plotting._anonymous_labels(values)
     # value 30 (index 1) is the highest -> rank 1
-    assert result.labels[1] == "Current 1"
+    assert result.labels == ["Rank 3", "Rank 1", "Rank 2"]
+    assert result.order == [1, 2, 0]
 
 
 # ---------------------------------------------------------------------------
-# Anonymised charts: no real names leak, Current/Expansion labels present,
-# numbering follows value rank, highest value visually leftmost.
+# Anonymised charts: no real names leak, Rank N labels present, numbering
+# follows value rank, highest value visually leftmost.
 
 
 def test_plot_team_values_anonymize_hides_real_names(analysis):
@@ -243,10 +313,9 @@ def test_plot_team_values_anonymize_hides_real_names(analysis):
     texts = _texts(ax)
     assert not _contains_any(texts, real_names)
     assert any(_RANK_SUFFIX.match(t) for t in texts)
-    assert all(t.startswith("Current") for t in texts if _RANK_SUFFIX.match(t))
 
 
-def test_plot_team_values_anonymize_mixed_groups_rank_and_order(outcome):
+def test_plot_team_values_anonymize_ranks_across_both_groups(outcome):
     valuations = [*outcome.after_existing, *outcome.after_expansion]
     expansion_ids = {v.roster_id for v in outcome.after_expansion}
     ax = plotting.plot_team_values(
@@ -254,16 +323,14 @@ def test_plot_team_values_anonymize_mixed_groups_rank_and_order(outcome):
     )
     actual_labels = [t.get_text() for t in ax.get_xticklabels()]
 
-    is_expansion = [v.roster_id in expansion_ids for v in valuations]
     values = [v.total_value for v in valuations]
-    expected = plotting._anonymous_labels(values, is_expansion)
+    expected = plotting._anonymous_labels(values)
     expected_labels_in_order = [expected.labels[i] for i in expected.order]
 
     assert actual_labels == expected_labels_in_order
-    assert any(label.startswith("Expansion") for label in actual_labels)
-    assert any(label.startswith("Current") for label in actual_labels)
-    # Highest value overall is visually leftmost (last in a bottom-up barh).
-    assert actual_labels[0].endswith(" 1")
+    # One shared ranking, so the labels read 1..N left to right regardless of
+    # which teams are expansion teams.
+    assert actual_labels == [f"Rank {i + 1}" for i in range(len(valuations))]
 
 
 def test_plot_starter_bench_baselines_anonymize_hides_real_names(analysis):
@@ -275,10 +342,10 @@ def test_plot_starter_bench_baselines_anonymize_hides_real_names(analysis):
     for ax in axes:
         texts = _texts(ax)
         assert not _contains_any(texts, real_names)
-        assert all(t.startswith("Current") for t in texts if _RANK_SUFFIX.match(t))
+        assert any(_RANK_SUFFIX.match(t) for t in texts)
     # Leftmost bar in the "Starters" panel is the team with the most starter value.
     top_label = axes[0].get_xticklabels()[0].get_text()
-    assert top_label == "Current 1"
+    assert top_label == "Rank 1"
 
 
 def test_plot_value_lost_anonymize_hides_real_names_and_orders_topmost(outcome):
@@ -289,7 +356,7 @@ def test_plot_value_lost_anonymize_hides_real_names_and_orders_topmost(outcome):
     assert any(_RANK_SUFFIX.match(t) for t in texts)
     # The team that lost the most value is visually leftmost.
     top_label = ax.get_xticklabels()[0].get_text()
-    assert top_label == "Current 1"
+    assert top_label == "Rank 1"
 
 
 def test_plot_losses_anonymize_shares_one_order_across_panels(outcome):
@@ -302,9 +369,176 @@ def test_plot_losses_anonymize_shares_one_order_across_panels(outcome):
     labels = per_panel[0]
     assert labels
     assert not _contains_any(labels, real_names)
-    assert labels[0] == "Current 1"
+    assert labels[0] == "Rank 1"
     for ax in axes:
         assert not _contains_any(_texts(ax), real_names)
+
+
+# ---------------------------------------------------------------------------
+# Module-wide invariant: no bar chart draws a value/percentage label over its
+# bars, named or anonymized. A slide-ready figure reads its magnitudes from
+# bar height/colour and the axis, not from printed numbers competing with the
+# bars for space. plot_expansion_vs_existing is the one documented exception
+# (a strip/dot chart, where the dot label is the only quantitative readout),
+# so it is covered by its own tests instead of this one.
+
+
+def _chart_axes(chart_key, outcome, analysis):
+    """Build one of the standard charts and return its list of axes."""
+    return list(_CHART_CASES[chart_key](outcome, analysis))
+
+
+_CHART_CASES = {
+    "team_values": lambda o, a: [plotting.plot_team_values(o.after)],
+    "team_values_anon": lambda o, a: [
+        plotting.plot_team_values(o.after, anonymize=True)
+    ],
+    "starter_bench_values": lambda o, a: plotting.plot_starter_bench_values(o.after),
+    "starter_bench_values_anon": lambda o, a: plotting.plot_starter_bench_values(
+        o.after, anonymize=True
+    ),
+    "starter_bench_baselines": lambda o, a: plotting.plot_starter_bench_baselines(
+        o.before, a.baselines
+    ),
+    "starter_bench_baselines_anon": lambda o, a: plotting.plot_starter_bench_baselines(
+        o.before, a.baselines, anonymize=True
+    ),
+    "value_with_extras": lambda o, a: plotting.plot_value_with_extras(o.after),
+    "value_with_extras_anon": lambda o, a: plotting.plot_value_with_extras(
+        o.after, anonymize=True
+    ),
+    "value_lost": lambda o, a: [plotting.plot_value_lost(o)],
+    "value_lost_anon": lambda o, a: [plotting.plot_value_lost(o, anonymize=True)],
+    "losses": lambda o, a: plotting.plot_losses(o),
+    "losses_anon": lambda o, a: plotting.plot_losses(o, anonymize=True),
+    "league_landscape": lambda o, a: plotting.plot_league_landscape(
+        a.snapshot.valuations
+    ),
+    "positional_starter_values": lambda o, a: [
+        plotting.plot_positional_starter_values(
+            __import__(
+                "ff_expansion.reporting", fromlist=["x"]
+            ).positional_starter_comparison(o),
+            phase="after",
+        )
+    ],
+    "scenario_comparison": lambda o, a: plotting.plot_scenario_comparison(
+        a.run_all(
+            {"protect": ProtectStrategy(protect_starters=True)},
+            roster_target=RosterTarget.of(5),
+        )
+    ),
+    "scenario_grid": lambda o, a: plotting.plot_scenario_grid(
+        run_scenario_grid(
+            a,
+            STANDARD_EXPOSURES()[:2],
+            {"starters": RosterTarget.starters(), "full": RosterTarget.full()},
+        )
+    ),
+    "expansion_vs_existing": lambda o, a: plotting.plot_expansion_vs_existing(o),
+}
+
+# Every chart above except the documented strip-chart exception.
+_BAR_CHART_KEYS = [k for k in _CHART_CASES if k != "expansion_vs_existing"]
+
+# The subset with more than one panel -- used by the stacking test below.
+_MULTI_PANEL_KEYS = [
+    "starter_bench_values",
+    "starter_bench_values_anon",
+    "starter_bench_baselines",
+    "starter_bench_baselines_anon",
+    "value_with_extras",
+    "value_with_extras_anon",
+    "losses",
+    "losses_anon",
+    "league_landscape",
+    "scenario_comparison",
+    "scenario_grid",
+]
+
+
+@pytest.mark.parametrize("chart_key", _BAR_CHART_KEYS)
+def test_no_chart_draws_text_over_its_bars(outcome, analysis, chart_key):
+    """Colour, position and the axis carry every magnitude here now; a bare
+    value label would (for a named chart) just be redundant with the axis,
+    and (for an anonymized chart) would re-identify a real team just as
+    surely as its name would to anyone who knows the league."""
+    for ax in _chart_axes(chart_key, outcome, analysis):
+        assert _value_label_texts(ax) == []
+
+
+@pytest.mark.parametrize("chart_key", list(_CHART_CASES))
+def test_figures_fit_the_slide_box(outcome, analysis, chart_key):
+    """Every figure here is meant to drop into a single column of a 16:9
+    slide (13.333in x 7.5in) without PowerPoint rescaling it."""
+    axes = _chart_axes(chart_key, outcome, analysis)
+    width, height = axes[0].figure.get_size_inches()
+    assert width <= plotting.MAX_WIDTH + 1e-9
+    assert height <= plotting.MAX_HEIGHT + 1e-9
+
+
+@pytest.mark.parametrize("chart_key", list(_CHART_CASES))
+def test_saved_figures_fit_the_slide_box(outcome, analysis, chart_key, tmp_path):
+    """The saved file, not the figure, is what gets pasted onto the slide.
+
+    ``save_figure`` writes with ``bbox_inches="tight"``, which grows the image
+    past ``figsize`` to fit anything hanging outside the canvas -- so a figure
+    sized exactly at the cap lands over it. Guards the ``_SAVE_BLEED`` margin
+    that keeps the written PNG inside the box.
+    """
+    axes = _chart_axes(chart_key, outcome, analysis)
+    path = plotting.save_figure(axes, tmp_path / f"{chart_key}.png", dpi=100)
+    with Image.open(path) as img:
+        width, height = (side / 100 for side in img.size)
+    assert width <= plotting.MAX_WIDTH
+    assert height <= plotting.MAX_HEIGHT
+
+
+def test_svg_keeps_labels_as_editable_text(outcome, tmp_path):
+    """The point of the vector copy: a design tool can retype and restyle the
+    labels. Matplotlib's default converts every string to glyph outlines,
+    which would leave nothing but anonymous paths to work with."""
+    axes = plotting.plot_losses(outcome, anonymize=True)
+    svg = plotting.save_figure(axes, tmp_path / "losses.svg").read_text()
+    labels = re.findall(r"<text[^>]*>([^<]+)</text>", svg)
+    assert "Rank 1" in labels
+    # Outlined text shows up as <use> references into a glyph <defs> block.
+    assert "<use" not in svg
+
+
+def test_svg_is_stable_across_runs(outcome, tmp_path):
+    """Re-running a notebook must not rewrite every figure in the report
+    directory. Guards both the fixed ``svg.hashsalt`` (element ids are
+    otherwise seeded per process) and the suppressed date stamp."""
+    first, second = (
+        plotting.save_figure(
+            plotting.plot_value_lost(outcome), tmp_path / f"{name}.svg"
+        ).read_text()
+        for name in ("a", "b")
+    )
+    assert first == second
+
+
+@pytest.mark.parametrize("chart_key", _MULTI_PANEL_KEYS)
+def test_multi_panel_charts_are_stacked_in_one_column(outcome, analysis, chart_key):
+    """Every multi-panel chart except the documented plot_expansion_vs_existing
+    exception stacks its panels as N rows x 1 column, so each panel keeps the
+    full figure width."""
+    axes = _chart_axes(chart_key, outcome, analysis)
+    assert len(axes) > 1
+    for ax in axes:
+        geometry = ax.get_subplotspec().get_gridspec().get_geometry()
+        assert geometry == (len(axes), 1)
+
+
+def test_plot_expansion_vs_existing_is_not_stacked(outcome):
+    """The one exception: a strip/dot chart whose panels each occupy a single
+    x position, so stacking it would waste width rather than gain
+    legibility -- it stays 1 row x 3 columns."""
+    axes = plotting.plot_expansion_vs_existing(outcome)
+    for ax in axes:
+        geometry = ax.get_subplotspec().get_gridspec().get_geometry()
+        assert geometry == (1, len(axes))
 
 
 def test_plot_expansion_vs_existing_anonymize_labels_expansion_dots(outcome):
@@ -312,12 +546,12 @@ def test_plot_expansion_vs_existing_anonymize_labels_expansion_dots(outcome):
     axes = plotting.plot_expansion_vs_existing(outcome, anonymize=True)
     all_texts = [t.get_text() for ax in axes for t in ax.texts if t.get_text()]
     assert not _contains_any(all_texts, real_names)
-    assert any(t.startswith("Expansion 1") for t in all_texts)
+    assert any(t.startswith("Rank 1") for t in all_texts)
 
     # Rank 1 should carry the highest expansion-team value in the total panel.
     top_value = max(v.total_value for v in outcome.after_expansion)
     assert any(
-        t.startswith("Expansion 1") and plotting._fmt(top_value) in t for t in all_texts
+        t.startswith("Rank 1") and plotting._fmt(top_value) in t for t in all_texts
     )
 
 
@@ -384,6 +618,57 @@ def test_plot_positional_starter_values_renders(outcome, theme):
     assert len(ax.containers) == 4
     for container in ax.containers:
         assert len(container.patches) == len(outcome.after)
+
+
+def _legend_labels(ax) -> list[str]:
+    return [t.get_text() for t in ax.get_legend().get_texts()]
+
+
+def test_positional_legend_carries_the_baseline_total(outcome, analysis):
+    """A per-position nomination is priced against the sum of the floors, not
+    against any one of them, so the sum is what the legend has to state."""
+    from ff_expansion.reporting import positional_starter_comparison
+
+    ax = plotting.plot_positional_starter_values(
+        positional_starter_comparison(outcome),
+        phase="before",
+        baselines=analysis.baselines,
+    )
+    total = analysis.baselines.positional_baseline
+    assert any(
+        f"{plotting._fmt(total)} to supply per original team" in label
+        for label in _legend_labels(ax)
+    )
+
+
+def test_positional_baseline_total_covers_only_the_positions_drawn(outcome, analysis):
+    """Filtering the positions must not leave the legend quoting a total for
+    bars that are not on the chart."""
+    from ff_expansion.reporting import positional_starter_comparison
+
+    ax = plotting.plot_positional_starter_values(
+        positional_starter_comparison(outcome),
+        phase="before",
+        positions=["QB", "RB"],
+        baselines=analysis.baselines,
+    )
+    averages = analysis.baselines.positional_starter_averages
+    partial = averages["QB"] + averages["RB"]
+    assert partial < analysis.baselines.positional_baseline
+    assert any(
+        f"{plotting._fmt(partial)} to supply per original team" in label
+        for label in _legend_labels(ax)
+    )
+
+
+def test_positional_chart_without_baselines_has_no_total(outcome):
+    """No floors drawn, nothing to total."""
+    from ff_expansion.reporting import positional_starter_comparison
+
+    ax = plotting.plot_positional_starter_values(
+        positional_starter_comparison(outcome), phase="before"
+    )
+    assert not any("per original team" in label for label in _legend_labels(ax))
 
 
 def test_each_position_group_is_sorted_largest_first(outcome):
@@ -478,17 +763,27 @@ def test_plot_value_with_extras_counts_extras_for_expansion_teams_only(outcome):
     axes = plotting.plot_value_with_extras(
         outcome.after, expansion_roster_ids=expansion_ids
     )
-    labelled = {t.get_text() for t in axes[1].texts}
-    for team in outcome.after:
-        expected = (
+    # No labels drawn any more (see the no-value-labels invariant test), so
+    # this now reads the stacked bar heights directly: roster segment plus
+    # extras segment, matched back to a team by its x-axis name.
+    ax = axes[1]  # "Total + extras" panel
+    names = [t.get_text() for t in ax.get_xticklabels()]
+    by_name = {v.team_name: v for v in outcome.after}
+    roster_heights = [p.get_height() for p in ax.containers[0].patches]
+    extras_heights = [p.get_height() for p in ax.containers[1].patches]
+
+    for name, roster, extras in zip(names, roster_heights, extras_heights, strict=True):
+        team = by_name[name]
+        expected_total = (
             team.total_plus_extra_value
             if team.roster_id in expansion_ids
             else team.total_value
         )
-        assert f"{expected:,.0f}" in labelled
+        assert roster + extras == pytest.approx(expected_total)
 
     # And an existing team holding extras is still drawn on its roster alone.
     with_extras = [v for v in outcome.after_existing if v.extra_value > 0]
     assert with_extras, "fixture should have existing teams holding taxi/picks"
     for team in with_extras:
-        assert f"{team.total_plus_extra_value:,.0f}" not in labelled
+        idx = names.index(team.team_name)
+        assert extras_heights[idx] == pytest.approx(0.0)

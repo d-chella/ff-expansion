@@ -60,6 +60,77 @@ def test_draft_fills_every_expansion_roster(analysis):
         assert len([a for a in team.assets if a.is_player]) == 5
 
 
+def _drafted_positions(team):
+    counts: dict[str, int] = {}
+    for asset in team.assets:
+        if asset.is_player:
+            counts[asset.position] = counts.get(asset.position, 0) + 1
+    return counts
+
+
+def test_position_limits_cap_what_one_team_drafts(analysis):
+    """Left alone, best-available will stack a flex-eligible position: a TE
+    slot plus two flexes lets a team start three tight ends, which no manager
+    actually does."""
+    result = simulate_expansion_draft(
+        _plan(analysis),
+        analysis.snapshot.rosters,
+        analysis.settings,
+        new_teams=2,
+        roster_target=RosterTarget.starters(),
+        position_limits={"TE": 1},
+    )
+    for team in result.expansion_rosters:
+        assert _drafted_positions(team).get("TE", 0) <= 1
+
+
+def test_uncapped_positions_are_untouched_by_the_limit(analysis):
+    """A cap on one position must not quietly constrain the others."""
+    result = simulate_expansion_draft(
+        _plan(analysis),
+        analysis.snapshot.rosters,
+        analysis.settings,
+        new_teams=2,
+        roster_target=RosterTarget.starters(),
+        position_limits={"TE": 1},
+    )
+    for team in result.expansion_rosters:
+        counts = _drafted_positions(team)
+        assert sum(counts.values()) == analysis.settings.starter_count
+        assert counts.get("RB", 0) + counts.get("WR", 0) >= 2
+
+
+def test_a_position_limit_never_stalls_the_draft(analysis):
+    """The cap is a preference, not a rule of the draft. Capping every
+    position at one would otherwise leave nothing takeable and cut the draft
+    short; teams must still come away with a full roster."""
+    result = simulate_expansion_draft(
+        _plan(analysis),
+        analysis.snapshot.rosters,
+        analysis.settings,
+        new_teams=2,
+        roster_target=RosterTarget.starters(),
+        position_limits={"QB": 1, "RB": 1, "WR": 1, "TE": 1},
+    )
+    for team in result.expansion_rosters:
+        players = [a for a in team.assets if a.is_player]
+        assert len(players) == analysis.settings.starter_count
+
+
+def test_no_position_limits_leaves_the_draft_as_it_was(analysis):
+    kwargs = {
+        "rosters": analysis.snapshot.rosters,
+        "settings": analysis.settings,
+        "new_teams": 2,
+        "roster_target": RosterTarget.starters(),
+    }
+    baseline = simulate_expansion_draft(_plan(analysis), **kwargs)
+    explicit = simulate_expansion_draft(_plan(analysis), position_limits={}, **kwargs)
+    assert [s.asset.asset_id for s in baseline.selections] == [
+        s.asset.asset_id for s in explicit.selections
+    ]
+
+
 def test_drafted_players_leave_their_original_rosters(analysis):
     result = simulate_expansion_draft(
         _plan(analysis),
@@ -174,6 +245,37 @@ def test_donated_assets_go_to_expansion_teams_not_the_pool(analysis):
     assert donated_ids <= {
         a.asset_id for assets in result.losses_by_team().values() for a in assets
     }
+
+
+def test_donated_assets_are_credited_to_the_donor_not_the_receiver(analysis):
+    """Regression: a donated pick must count as a loss for whoever gave it up.
+
+    ``_distribute_donations`` used to re-stamp each asset with the *receiving*
+    expansion team's roster id before handing it back, which meant
+    ``losses_by_team`` silently filed every donation under the expansion team
+    that got it instead of the existing team that lost it.
+    """
+    plan = _plan(analysis, PickDonationTopUp(inner=NominateValueStrategy()))
+    result = simulate_expansion_draft(
+        plan,
+        analysis.snapshot.rosters,
+        analysis.settings,
+        new_teams=2,
+        roster_target=RosterTarget.of(4),
+    )
+    existing_ids = {r.roster_id for r in analysis.snapshot.rosters}
+    expansion_ids = {t.roster_id for t in result.expansion_rosters}
+    losses = result.losses_by_team()
+
+    assert set(losses) <= existing_ids
+    assert not set(losses) & expansion_ids
+
+    donated_by_existing_team = {
+        a.asset_id for assets in plan.by_team.values() for a in assets.donated
+    }
+    assert donated_by_existing_team
+    lost_ids = {a.asset_id for assets in losses.values() for a in assets}
+    assert donated_by_existing_team <= lost_ids
 
 
 def test_loss_order_follows_the_draft(analysis):
