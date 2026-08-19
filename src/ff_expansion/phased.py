@@ -25,11 +25,12 @@ from dataclasses import dataclass, field, replace
 from typing import cast
 
 from .draft import (
+    DEFAULT_NEED_BONUS,
     DraftResult,
     DraftSelection,
     _can_still_fill_lineup,
     _choose,
-    _lineup_targets,
+    _unfilled_positions,
     expansion_roster_ids,
 )
 from .models import Asset, AssetGroup, LeagueSettings, TeamRoster
@@ -131,6 +132,7 @@ def simulate_phased_draft(
     new_teams: int,
     phases: Sequence[Phase],
     position_protections: Mapping[str, int] = DEFAULT_POSITION_PROTECTIONS,
+    need_bonus: float = DEFAULT_NEED_BONUS,
     team_names: Sequence[str] | None = None,
 ) -> PhasedDraftResult:
     """Run the phased protect-and-draft mechanic.
@@ -224,7 +226,7 @@ def simulate_phased_draft(
                 picks_left = target_size - len(current_players)
                 lineup = optimal_lineup(current_players, settings)
                 unfilled = lineup.unfilled
-                targets = _lineup_targets(current_players, settings)
+                targets = _unfilled_positions(current_players, settings)
 
                 # The one-per-existing-team cap is a preference, not a rule of
                 # the draft — same convention `position_limits` uses in
@@ -267,7 +269,12 @@ def simulate_phased_draft(
                         )
                     ] or candidates
 
-                pick = _choose(viable, targets)
+                pick = _choose(
+                    viable,
+                    targets,
+                    must_fill=bool(unfilled),
+                    need_bonus=need_bonus,
+                )
                 if pick is None:
                     break
 
